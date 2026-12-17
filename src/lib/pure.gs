@@ -127,7 +127,7 @@ function decodeRow(bits) {
  * - ACL admin/teacher/teacher_all require sheet editor/owner permission; otherwise downgrade to viewer/none.
  * - Unregistered sheet editors (not in ACL) are downgraded to 'viewer' with unregisteredEditor=true (write blocked).
  */
-function resolveRoleDetail(email, acl, editors, viewers, owner) {
+function resolveRoleDetail(email, acl, editors, viewers, owner, sheetAccess) {
   if (!email || !String(email).trim()) {
     return { role: 'none', hit: null, isEditor: false, isViewer: false, unregisteredEditor: false };
   }
@@ -143,8 +143,8 @@ function resolveRoleDetail(email, acl, editors, viewers, owner) {
     if (viewers[i]) viewerSet[String(viewers[i]).trim().toLowerCase()] = true;
   }
 
-  var isEditor = e === ownerLow || Boolean(editorSet[e]);
-  var isViewer = isEditor || Boolean(viewerSet[e]);
+  var isEditor = e === ownerLow || Boolean(editorSet[e]) || Boolean(sheetAccess && sheetAccess.canEdit);
+  var isViewer = isEditor || Boolean(viewerSet[e]) || Boolean(sheetAccess && sheetAccess.canRead);
 
   var hit = null;
   for (i = 0; i < (acl || []).length; i++) {
@@ -187,8 +187,8 @@ function resolveRoleDetail(email, acl, editors, viewers, owner) {
 /**
  * Convenience wrapper returning only the role string.
  */
-function resolveRole(email, acl, editors, viewers, owner) {
-  return resolveRoleDetail(email, acl, editors, viewers, owner).role;
+function resolveRole(email, acl, editors, viewers, owner, sheetAccess) {
+  return resolveRoleDetail(email, acl, editors, viewers, owner, sheetAccess).role;
 }
 
 /**

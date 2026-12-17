@@ -11,20 +11,30 @@ function safeApi_(fn) {
   try {
     return fn();
   } catch (err) {
+    var msg = err && err.message ? String(err.message).slice(0, 180) : 'UNKNOWN_ERROR';
     return {
       ok: false,
       code: 'ERROR',
-      data: null,
-      warnings: ['서버 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.']
+      data: { errorDetail: msg },
+      warnings: ['서버 처리 중 오류가 발생했습니다. (' + msg + ')']
     };
   }
 }
 
 function buildBootstrap_(params) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var userCtx = getUserContext_(ss, false);
+  var ss = null;
+  var ssError = '';
+  try {
+    ss = SpreadsheetApp.getActiveSpreadsheet();
+  } catch (e) {
+    ssError = e && e.message ? String(e.message).slice(0, 180) : 'SPREADSHEET_ACCESS_ERROR';
+  }
   var authInfo = getAuthInfo_();
-  var config = readConfig_(ss);
+  var userCtx = getUserContext_(ss, false);
+  if (ssError && !userCtx.diag) {
+    userCtx.diag = ssError;
+  }
+  var config = ss ? readConfig_(ss) : { year: 2027, phase: 1 };
   var isTest = PropertiesService.getScriptProperties().getProperty('TEST_MODE') === 'true';
 
   if (userCtx.role === 'none') {

@@ -71,6 +71,16 @@ test('resolveRole handles admin, teacher_all, teacher, viewer, none, and unregis
   // ACL has teacher_all, but user was NOT invited to sheet -> downgraded to none
   const noSheetAcl = [{ email: 'uninvited@example.com', role: 'teacher_all' }];
   assert.equal(pure.resolveRole('uninvited@example.com', noSheetAcl, editors, viewers, owner), 'none');
+
+  // Consumer Gmail fallback: getOwner()/getEditors() return empty emails, but Range.canEdit() is true
+  assert.equal(
+    pure.resolveRole('admin@example.com', acl, [], [], '', { canRead: true, canEdit: true }),
+    'admin'
+  );
+  assert.equal(
+    pure.resolveRole('pastor@example.com', acl, [], [], '', { canRead: true, canEdit: false }),
+    'viewer'
+  );
 });
 
 test('canWriteClass enforces role and assigned class limits', () => {

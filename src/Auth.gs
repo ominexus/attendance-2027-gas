@@ -71,59 +71,123 @@ function getAuthInfo_() {
   }
 }
 
-function getUserContext_(ss, bypassCache) {
+function resolveSessionEmail_() {
   var email = '';
   try {
     email = String(Session.getActiveUser().getEmail() || '').trim().toLowerCase();
   } catch (e) {
     email = '';
   }
+  if (!email) {
+    try {
+      email = String(Session.getEffectiveUser().getEmail() || '').trim().toLowerCase();
+    } catch (e2) {
+      email = '';
+    }
+  }
+  return email;
+}
+
+function getUserContext_(ss, bypassCache) {
+  var email = resolveSessionEmail_();
 
   var cache = CacheService.getUserCache();
-  var cacheKey = 'role:' + (email || 'anon');
+  var cacheKey = 'role:v2:' + (email || 'anon');
   if (!bypassCache && email) {
     var cached = cache.get(cacheKey);
     if (cached) {
       try {
-        return JSON.parse(cached);
+        var parsed = JSON.parse(cached);
+        if (parsed && parsed.role && parsed.role !== 'none') return parsed;
       } catch (e) {
         // fall through
       }
     }
   }
 
-  var owner = '';
-  var editors = [];
-  var viewers = [];
-  try {
-    var ownerUser = ss.getOwner();
-    owner = ownerUser ? ownerUser.getEmail() : '';
-    editors = ss.getEditors().map(function (u) { return u.getEmail(); });
-    viewers = ss.getViewers().map(function (u) { return u.getEmail(); });
-  } catch (e) {
-    // If user has no sheet permission at all, SpreadsheetApp methods may throw
+  if (!ss) {
     return {
       email: email,
       name: '',
       title: '',
       role: 'none',
       assignedClasses: [],
-      unregisteredEditor: false
+      unregisteredEditor: false,
+      diag: 'NO_ACTIVE_SPREADSHEET'
     };
   }
 
-  var acl = readAcl_(ss);
-  var detail = resolveRoleDetail(email, acl, editors, viewers, owner);
+  var canRead = false;
+  var canEdit = false;
+  var owner = '';
+  var editors = [];
+  var viewers = [];
+  var diagParts = [];
+
+  try {
+    var sheets = ss.getSheets();
+    if (sheets && sheets.length > 0) {
+      canRead = true;
+      try {
+        canEdit = Boolean(sheets[0].getRange(1, 1).canEdit());
+      } catch (eEdit) {
+        diagParts.push('canEditErr');
+      }
+    }
+  } catch (eRead) {
+    return {
+      email: email,
+      name: '',
+      title: '',
+      role: 'none',
+      assignedClasses: [],
+      unregisteredEditor: false,
+      diag: 'SHEET_READ_DENIED'
+    };
+  }
+
+  try {
+    var ownerUser = ss.getOwner();
+    owner = ownerUser ? String(ownerUser.getEmail() || '').trim().toLowerCase() : '';
+  } catch (eOwn) {
+    diagParts.push('ownerErr');
+  }
+  try {
+    editors = ss.getEditors().map(function (u) { return String(u.getEmail() || '').trim().toLowerCase(); }).filter(Boolean);
+  } catch (eEds) {
+    diagParts.push('editorsErr');
+  }
+  try {
+    viewers = ss.getViewers().map(function (u) { return String(u.getEmail() || '').trim().toLowerCase(); }).filter(Boolean);
+  } catch (eVws) {
+    diagParts.push('viewersErr');
+  }
+
+  var acl = [];
+  try {
+    acl = readAcl_(ss);
+  } catch (eAcl) {
+    diagParts.push('aclErr');
+  }
+
+  var detail = resolveRoleDetail(email, acl, editors, viewers, owner, {
+    canRead: canRead,
+    canEdit: canEdit
+  });
   var ctx = {
     email: email,
     name: detail.hit ? detail.hit.name : '',
     title: detail.hit ? detail.hit.title : '',
     role: detail.role,
     assignedClasses: detail.hit ? detail.hit.assignedClasses : [],
-    unregisteredEditor: detail.unregisteredEditor
+    unregisteredEditor: detail.unregisteredEditor,
+    diag: detail.role === 'none'
+      ? ('email=' + (email ? 'ok' : 'empty') + ',read=' + canRead + ',edit=' + canEdit + ',acl=' + acl.length + (diagParts.length ? ',' + diagParts.join('|') : ''))
+      : ''
   };
 
-  if (email) {
+  // Never cache role='none' so permission fixes take effect immediately on reload
+  if (email && ctx.role !== 'none') {
     try {
       cache.put(cacheKey, JSON.stringify(ctx), 30);
     } catch (e) {
