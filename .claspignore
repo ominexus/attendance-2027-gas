@@ -1,11 +1,12 @@
-**/**
-!src/**/*.gs
-!src/**/*.html
-!src/appsscript.json
+# rootDir is "src", so clasp scans inside src/.
+# Exclude non-GAS directories and stray JSON/Markdown files while allowing appsscript.json and all .gs/.html in subdirs.
+.git/**
 .github/**
+node_modules/**
 tests/**
 landing/**
 docs/**
-README.md
-package.json
-package-lock.json
+*.md
+*.json
+!appsscript.json
+!src/appsscript.json
