@@ -1,0 +1,14 @@
+{
+  "name": "attendance-2027-gas",
+  "version": "1.0.0",
+  "private": true,
+  "description": "2027 고등부 출석부 Google Apps Script 웹앱 (구글 시트 단일 원본 + 프레시 시트 순수 2상태 UI)",
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "test:pure": "node --test tests/pure.test.js",
+    "test:hygiene": "node --test tests/hygiene.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

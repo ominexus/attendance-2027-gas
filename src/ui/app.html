@@ -1,0 +1,1073 @@
+<script>
+  (function () {
+    'use strict';
+
+    var STORAGE_CACHE_KEY = 'att2027_grid_cache_v1';
+    var STORAGE_QUEUE_KEY = 'att2027_offline_queue_v1';
+    var CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+    var POLL_MS = 30000;
+    var DEBOUNCE_MS = 400;
+
+    var boot = window.__BOOTSTRAP__ || { ok: false, code: 'ERROR', data: null, warnings: [] };
+    var state = {
+      user: (boot.data && boot.data.user) || { email: '', name: '', title: '', role: 'none', assignedClasses: [], unregisteredEditor: false },
+      auth: (boot.data && boot.data.auth) || { needsAuth: false, authUrl: '' },
+      config: (boot.data && boot.data.config) || { year: 2027, dates: [], today: '', anchorDate: '', lockWeeks: 2, pastEditOpenUntil: '', phase: 1, mode: '정상', testMode: false },
+      requestedWeek: (boot.data && boot.data.requestedWeek) || '',
+      classes: (boot.data && boot.data.classes) || [],
+      cells: (boot.data && boot.data.cells) || {},
+      totals: (boot.data && boot.data.totals) || { byClass: {}, byGrade: { g1: [], g2: [], g3: [] }, byWeek: [], jeondoByWeek: [], totalStudents: 0, top10: [], streak3Count: 0 },
+      notes: (boot.data && boot.data.notes) || {},
+      guests: (boot.data && boot.data.guests) || [],
+      guestAttendance: (boot.data && boot.data.guestAttendance) || {},
+      rev: (boot.data && boot.data.rev) || 0,
+      schema: (boot.data && boot.data.schema) || '',
+      warnings: boot.warnings || [],
+      activeDate: '',
+      pendingMap: {},       // key: classId|studentId|date -> { classId, student, date, value, expected }
+      savingCount: 0,
+      lastSavedAt: '',
+      offline: !navigator.onLine,
+      modal: null           // null | { type:'note'|'guests'|'settings'|'stats', ... }
+    };
+
+    var debounceTimer = null;
+    var pollTimer = null;
+    var toastTimer = null;
+
+    function esc(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function shortMd(ymd) {
+      var p = String(ymd || '').split('-');
+      return p.length === 3 ? Number(p[1]) + '/' + Number(p[2]) : ymd;
+    }
+
+    function nowHm() {
+      var d = new Date();
+      var h = d.getHours() < 10 ? '0' + d.getHours() : String(d.getHours());
+      var m = d.getMinutes() < 10 ? '0' + d.getMinutes() : String(d.getMinutes());
+      return h + ':' + m;
+    }
+
+    function showToast(msg) {
+      var el = document.getElementById('toast');
+      if (!el) return;
+      el.textContent = msg;
+      el.classList.add('is-open');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(function () {
+        el.classList.remove('is-open');
+      }, 2400);
+    }
+
+    function safeStorageGet(store, key) {
+      try {
+        var raw = store.getItem(key);
+        return raw ? JSON.parse(raw) : null;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function safeStorageSet(store, key, val) {
+      try {
+        store.setItem(key, JSON.stringify(val));
+      } catch (e) {
+        // Safari private mode / storage blocked -> memory-only fallback
+      }
+    }
+
+    function safeStorageRemove(store, key) {
+      try { store.removeItem(key); } catch (e) {}
+    }
+
+    function persistCache() {
+      var payload = {
+        rev: state.rev,
+        ts: Date.now(),
+        grid: { cells: state.cells, totals: state.totals }
+      };
+      safeStorageSet(window.sessionStorage, STORAGE_CACHE_KEY, payload);
+      safeStorageSet(window.localStorage, STORAGE_CACHE_KEY, payload);
+    }
+
+    function loadOfflineQueue() {
+      var q = safeStorageGet(window.localStorage, STORAGE_QUEUE_KEY);
+      if (q && typeof q === 'object') {
+        Object.keys(q).forEach(function (k) {
+          state.pendingMap[k] = q[k];
+        });
+      }
+    }
+
+    function persistOfflineQueue() {
+      var keys = Object.keys(state.pendingMap);
+      if (!keys.length) {
+        safeStorageRemove(window.localStorage, STORAGE_QUEUE_KEY);
+      } else {
+        safeStorageSet(window.localStorage, STORAGE_QUEUE_KEY, state.pendingMap);
+      }
+    }
+
+    function clearLocalDeviceData() {
+      safeStorageRemove(window.sessionStorage, STORAGE_CACHE_KEY);
+      safeStorageRemove(window.localStorage, STORAGE_CACHE_KEY);
+      safeStorageRemove(window.localStorage, STORAGE_QUEUE_KEY);
+      state.pendingMap = {};
+      showToast('이 기기의 캐시와 대기열을 삭제했습니다.');
+      render();
+    }
+
+    function callGas(fnName, arg, onOk, onErr) {
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        if (onErr) onErr(new Error('Apps Script runtime unavailable'));
+        return;
+      }
+      var runner = google.script.run
+        .withSuccessHandler(function (res) { if (onOk) onOk(res); })
+        .withFailureHandler(function (err) { if (onErr) onErr(err); });
+      if (arg === undefined) runner[fnName]();
+      else runner[fnName](arg);
+    }
+
+    function canWriteClassClient(classId) {
+      if (state.config.mode === '시트전용') return false;
+      var role = state.user.role;
+      if (role === 'admin' || role === 'teacher_all') return true;
+      if (role === 'teacher') {
+        var list = state.user.assignedClasses || [];
+        return list.indexOf('ALL') >= 0 || list.indexOf(classId) >= 0;
+      }
+      return false;
+    }
+
+    function isPastEditOpen() {
+      if (!state.config.pastEditOpenUntil) return false;
+      var exp = Date.parse(state.config.pastEditOpenUntil);
+      return !isNaN(exp) && Date.now() < exp;
+    }
+
+    function isDateLocked(dateIdx) {
+      if (isPastEditOpen()) return false;
+      var dates = state.config.dates || [];
+      var anchorIdx = dates.indexOf(state.config.anchorDate);
+      if (anchorIdx < 0) return false;
+      var limit = typeof state.config.lockWeeks === 'number' ? state.config.lockWeeks : 2;
+      return dateIdx < anchorIdx - limit;
+    }
+
+    function isDateFuture(dateIdx) {
+      var dates = state.config.dates || [];
+      var anchorIdx = dates.indexOf(state.config.anchorDate);
+      return anchorIdx >= 0 && dateIdx > anchorIdx;
+    }
+
+    function getCellBit(classId, stuIdx, dateIdx) {
+      var arr = state.cells[classId];
+      if (!arr || !arr[stuIdx]) return '-';
+      return arr[stuIdx].charAt(dateIdx) === '1' ? '1' : '-';
+    }
+
+    function setCellBit(classId, stuIdx, dateIdx, bit) {
+      var arr = state.cells[classId];
+      if (!arr || typeof arr[stuIdx] !== 'string') return;
+      var s = arr[stuIdx];
+      arr[stuIdx] = s.slice(0, dateIdx) + bit + s.slice(dateIdx + 1);
+    }
+
+    function findStudentLocation(classId, studentId) {
+      for (var ci = 0; ci < state.classes.length; ci++) {
+        if (state.classes[ci].id !== classId) continue;
+        var stus = state.classes[ci].students || [];
+        for (var si = 0; si < stus.length; si++) {
+          if (stus[si].id === studentId) return { cls: state.classes[ci], student: stus[si], stuIdx: si };
+        }
+      }
+      return null;
+    }
+
+    function updateUrlWeek(dateStr) {
+      state.activeDate = dateStr;
+      try {
+        if (typeof google !== 'undefined' && google.script && google.script.history) {
+          google.script.history.replace(null, { w: dateStr }, '');
+        }
+      } catch (e) {}
+    }
+
+    function scrollToWeek(dateStr, opts) {
+      var center = !opts || opts.center !== false;
+      var th = document.querySelector('th[data-date="' + dateStr + '"]');
+      if (!th) return;
+      th.scrollIntoView({ behavior: opts && opts.instant ? 'auto' : 'smooth', inline: center ? 'center' : 'start', block: 'nearest' });
+      updateUrlWeek(dateStr);
+      if (opts && opts.pulse) {
+        th.classList.add('pulse-today');
+        setTimeout(function () { th.classList.remove('pulse-today'); }, 700);
+      }
+    }
+
+    function stepWeek(delta) {
+      var dates = state.config.dates || [];
+      var curIdx = dates.indexOf(state.activeDate || state.config.anchorDate);
+      if (curIdx < 0) curIdx = 0;
+      var nextIdx = Math.max(0, Math.min(dates.length - 1, curIdx + delta));
+      scrollToWeek(dates[nextIdx], { center: true });
+    }
+
+    function roleLabel(role) {
+      if (role === 'admin') return '서기';
+      if (role === 'teacher_all') return '서기부';
+      if (role === 'teacher') return '교사';
+      if (role === 'viewer') return '열람';
+      return '권한 없음';
+    }
+
+    function renderSaveBadgeHtml() {
+      var pendingKeys = Object.keys(state.pendingMap);
+      if (state.offline) {
+        return '<span class="save-badge is-offline" id="saveBadge">오프라인' + (pendingKeys.length ? ' · 대기 ' + pendingKeys.length : '') + '</span>';
+      }
+      if (state.savingCount > 0 || pendingKeys.length > 0) {
+        return '<span class="save-badge is-saving" id="saveBadge">저장 중 ' + Math.max(state.savingCount, pendingKeys.length) + '</span>';
+      }
+      return '<span class="save-badge" id="saveBadge">저장됨' + (state.lastSavedAt ? ' ' + state.lastSavedAt : '') + ' ✓</span>';
+    }
+
+    function refreshSaveBadgeOnly() {
+      var el = document.getElementById('saveBadge');
+      if (!el) return;
+      el.outerHTML = renderSaveBadgeHtml();
+    }
+
+    function renderMonthHeaderCells(dates) {
+      var html = '';
+      var i = 0;
+      while (i < dates.length) {
+        var m = Number(dates[i].slice(5, 7));
+        var span = 1;
+        while (i + span < dates.length && Number(dates[i + span].slice(5, 7)) === m) span++;
+        html += '<th colspan="' + span + '">' + m + '월</th>';
+        i += span;
+      }
+      return html;
+    }
+
+    function renderDateHeaderCells(dates) {
+      var anchor = state.config.anchorDate;
+      return dates
+        .map(function (d, idx) {
+          var cls = [];
+          if (d === anchor) cls.push('is-today');
+          if (isDateLocked(idx)) cls.push('is-locked');
+          var isXmas = d.slice(5) === '12-25';
+          if (isXmas) cls.push('is-special');
+          var label = shortMd(d) + (isXmas ? '<br><span style="font-size:10px;font-family:var(--font-ui);">성탄</span>' : '');
+          var lockMark = isDateLocked(idx) ? '<span class="lock-icon" aria-label="잠금">🔒</span>' : '';
+          return '<th scope="col" data-date="' + esc(d) + '" class="' + cls.join(' ') + '">' + label + lockMark + '</th>';
+        })
+        .join('');
+    }
+
+    function renderGridHtml() {
+      var dates = state.config.dates || [];
+      var anchor = state.config.anchorDate;
+      var totals = state.totals || {};
+
+      var tbodies = (state.classes || [])
+        .map(function (cls) {
+          var classCounts = (totals.byClass && totals.byClass[cls.id]) || [];
+          var headCounts = dates
+            .map(function (d, di) {
+              var c = classCounts[di] || 0;
+              return '<td class="class-count">' + (c > 0 ? c : '') + '</td>';
+            })
+            .join('');
+
+          var teacherTag = cls.teacher ? ' · ' + esc(cls.teacher) : '';
+          var headerRow =
+            '<tr class="class-head">' +
+              '<td colspan="2" class="class-sticky">' + esc(cls.label) + teacherTag + ' <span style="color:var(--text-sub);font-weight:500;">(' + (cls.students || []).length + '명)</span></td>' +
+              headCounts +
+            '</tr>';
+
+          var bodyRows = '';
+          if (!cls.students || !cls.students.length) {
+            bodyRows =
+              '<tr class="empty-class-row">' +
+                '<td colspan="' + (dates.length + 2) + '">신입 1학년 20명 예약 공간 — 명단 확정 후 `학생 명단`에 입력하고 동기화하세요.</td>' +
+              '</tr>';
+          } else {
+            bodyRows = cls.students
+              .map(function (st, si) {
+                var hasNoteOnActive = Boolean(state.notes[st.id + '|' + (state.activeDate || anchor)]);
+                var attCells = dates
+                  .map(function (d, di) {
+                    var bit = getCellBit(cls.id, si, di);
+                    var present = bit === '1';
+                    var cellCls = ['att-cell'];
+                    if (present) cellCls.push('is-present');
+                    if (d === anchor) cellCls.push('is-today');
+                    if (isDateLocked(di)) cellCls.push('is-locked');
+                    else if (isDateFuture(di)) cellCls.push('is-future');
+                    if (state.pendingMap[cls.id + '|' + st.id + '|' + d]) cellCls.push('is-pending');
+
+                    return (
+                      '<td class="' + cellCls.join(' ') + '"' +
+                        ' tabindex="0"' +
+                        ' role="checkbox"' +
+                        ' aria-checked="' + (present ? 'true' : 'false') + '"' +
+                        ' aria-label="' + esc(st.name + ' ' + shortMd(d) + (present ? ' 출석' : ' 미기록')) + '"' +
+                        ' data-action="toggle-cell"' +
+                        ' data-class="' + esc(cls.id) + '"' +
+                        ' data-student="' + esc(st.id) + '"' +
+                        ' data-sidx="' + si + '"' +
+                        ' data-date="' + esc(d) + '"' +
+                        ' data-didx="' + di + '">' +
+                        '<div class="cell-inner">' + (present ? '✓' : '') + '</div>' +
+                      '</td>'
+                    );
+                  })
+                  .join('');
+
+                return (
+                  '<tr class="student-row">' +
+                    '<td class="col-name" scope="row">' +
+                      '<button type="button" class="name-btn" data-action="open-note" data-class="' + esc(cls.id) + '" data-student="' + esc(st.id) + '" data-name="' + esc(st.name) + '">' +
+                        '<span class="name-text">' + esc(st.name) + '</span>' +
+                        (hasNoteOnActive ? '<span class="note-dot" title="메모 있음"></span>' : '') +
+                      '</button>' +
+                    '</td>' +
+                    '<td class="col-gender"><span class="gender-badge">' + esc(st.gender || '-') + '</span></td>' +
+                    attCells +
+                  '</tr>'
+                );
+              })
+              .join('');
+          }
+
+          return '<tbody class="class-block">' + headerRow + bodyRows + '</tbody>';
+        })
+        .join('');
+
+      var sumCells = dates
+        .map(function (d, di) {
+          var v = (totals.byWeek && totals.byWeek[di]) || 0;
+          return '<td class="' + (d === anchor ? 'is-today' : '') + '">' + v + '</td>';
+        })
+        .join('');
+
+      var jeondoCells = dates
+        .map(function (d, di) {
+          var v = (totals.jeondoByWeek && totals.jeondoByWeek[di]) || 0;
+          return '<td class="' + (d === anchor ? 'is-today' : '') + '">' + v + '</td>';
+        })
+        .join('');
+
+      return (
+        '<div class="grid-wrap" id="gridWrap">' +
+          '<table class="sheet-table" role="grid">' +
+            '<thead>' +
+              '<tr class="month-row">' +
+                '<th colspan="2" class="col-corner">' + esc(state.config.year) + ' 출석 격자</th>' +
+                renderMonthHeaderCells(dates) +
+              '</tr>' +
+              '<tr class="date-row">' +
+                '<th scope="col" class="col-name">이름</th>' +
+                '<th scope="col" class="col-gender">성별</th>' +
+                renderDateHeaderCells(dates) +
+              '</tr>' +
+            '</thead>' +
+            tbodies +
+            '<tfoot>' +
+              '<tr class="sum-row"><td colspan="2" class="sum-label">합계</td>' + sumCells + '</tr>' +
+              '<tr class="jeondo-row"><td colspan="2" class="sum-label">전도</td>' + jeondoCells + '</tr>' +
+            '</tfoot>' +
+          '</table>' +
+        '</div>'
+      );
+    }
+
+    function renderBannersHtml() {
+      var list = [];
+      if (state.auth && state.auth.needsAuth) {
+        list.push(
+          '<div class="banner is-danger">' +
+            '<span>일부 구글 시트 권한이 거부되어 있습니다.</span>' +
+            '<a class="btn btn-primary" href="' + esc(state.auth.authUrl) + '" target="_top">권한 다시 허용</a>' +
+          '</div>'
+        );
+      }
+      if (state.user.unregisteredEditor) {
+        list.push(
+          '<div class="banner"><span>시트 편집 권한은 있으나 앱 ACL(교사 명단)에 미등록 상태입니다. 읽기 전용으로 열렸습니다 — 서기에게 등록을 요청하세요.</span></div>'
+        );
+      }
+      if (state.config.mode === '시트전용') {
+        list.push('<div class="banner is-danger"><span>현재 시트 전용(읽기 전용) 모드입니다. 구글 시트에서 직접 입력해 주세요.</span></div>');
+      }
+      if (isPastEditOpen()) {
+        list.push(
+          '<div class="banner">' +
+            '<span>과거 수정 허용 중(10분 자동 재잠금) — 끝나면 다시 잠그세요.</span>' +
+            (state.user.role === 'admin' ? '<button class="btn" data-action="lock-past">다시 잠그기</button>' : '') +
+          '</div>'
+        );
+      }
+      var unsentCount = Object.keys(state.pendingMap).length;
+      if (unsentCount > 0 && state.savingCount === 0) {
+        list.push(
+          '<div class="banner">' +
+            '<span>보내지 않은 변경 ' + unsentCount + '건이 있습니다.</span>' +
+            '<button class="btn btn-primary" data-action="flush-queue">다시 보내기</button>' +
+          '</div>'
+        );
+      }
+      (state.warnings || []).forEach(function (w) {
+        var syncBtn = w.indexOf('명단 불일치') >= 0 && state.user.role === 'admin'
+          ? '<button class="btn btn-primary" data-action="sync-roster">동기화</button>'
+          : '';
+        list.push('<div class="banner"><span>' + esc(w) + '</span>' + syncBtn + '</div>');
+      });
+      return list.length ? '<div class="banners">' + list.join('') + '</div>' : '';
+    }
+
+    function renderModalHtml() {
+      if (!state.modal) return '';
+      var m = state.modal;
+
+      if (m.type === 'stats') {
+        return window.StatsOverlay.renderHtml(state, m.date || state.activeDate || state.config.anchorDate, m.preview);
+      }
+
+      if (m.type === 'note') {
+        var dates = state.config.dates || [];
+        var curDate = m.date || state.activeDate || state.config.anchorDate;
+        var existing = state.notes[m.studentId + '|' + curDate];
+        var opts = dates
+          .map(function (d) {
+            return '<option value="' + esc(d) + '"' + (d === curDate ? ' selected' : '') + '>' + esc(d) + '</option>';
+          })
+          .join('');
+        var writable = canWriteClassClient(m.classId);
+
+        return (
+          '<div class="modal-backdrop" data-backdrop-close="1">' +
+            '<div class="modal-card" role="dialog" aria-modal="true" aria-label="결석 사유 메모">' +
+              '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+                '<strong>' + esc(m.name) + ' · 결석 사유/메모</strong>' +
+                '<button class="btn" data-action="close-modal">닫기</button>' +
+              '</div>' +
+              '<label class="field">날짜<select id="noteDateSelect">' + opts + '</select></label>' +
+              '<label class="field">사유 · 비고<textarea id="noteTextarea" placeholder="결석 사유나 특이사항을 입력하세요"' + (writable ? '' : ' disabled') + '>' + esc(existing ? existing.note : '') + '</textarea></label>' +
+              '<div style="display:flex;justify-content:flex-end;gap:8px;">' +
+                '<button class="btn" data-action="close-modal">취소</button>' +
+                (writable ? '<button class="btn btn-primary" data-action="save-note">저장</button>' : '') +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      if (m.type === 'guests') {
+        var curDateG = m.date || state.activeDate || state.config.anchorDate;
+        var presentIds = (state.guestAttendance && state.guestAttendance[curDateG]) || [];
+        var canEdit = state.user.role === 'admin' || state.user.role === 'teacher_all' || state.user.role === 'teacher';
+        var guestListHtml = (state.guests || [])
+          .filter(function (g) { return g.status !== '제외'; })
+          .map(function (g) {
+            var checked = presentIds.indexOf(g.id) >= 0;
+            return (
+              '<div class="guest-item">' +
+                '<div><strong>' + esc(g.name) + '</strong> <span style="color:var(--text-sub);font-size:12px;">' + esc(g.grade) + ' · ' + esc(g.gender || '-') + (g.inviter ? ' · 인도 ' + esc(g.inviter) : '') + '</span></div>' +
+                '<button class="btn ' + (checked ? 'btn-primary' : '') + '" data-action="toggle-guest" data-gid="' + esc(g.id) + '" data-gname="' + esc(g.name) + '"' + (canEdit ? '' : ' disabled') + '>' +
+                  (checked ? '방문 ✓' : '방문 체크') +
+                '</button>' +
+              '</div>'
+            );
+          })
+          .join('') || '<div style="font-size:12px;color:var(--text-sub);">등록된 새친구가 없습니다.</div>';
+
+        return (
+          '<div class="modal-backdrop" data-backdrop-close="1">' +
+            '<div class="modal-card" role="dialog" aria-modal="true" aria-label="새친구 전도 관리">' +
+              '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+                '<strong>새친구 · 전도 (' + esc(shortMd(curDateG)) + ')</strong>' +
+                '<button class="btn" data-action="close-modal">닫기</button>' +
+              '</div>' +
+              '<div style="display:flex;flex-direction:column;gap:6px;">' + guestListHtml + '</div>' +
+              (canEdit
+                ? '<hr style="border:0;border-top:1px solid var(--grid-line);width:100%;margin:4px 0;">' +
+                  '<strong style="font-size:13px;">신규 새친구 추가 (당일 방문 자동 체크)</strong>' +
+                  '<div style="display:grid;grid-template-columns:1fr 72px 84px;gap:6px;">' +
+                    '<input id="guestName" placeholder="이름" class="btn" style="text-align:left;cursor:text;">' +
+                    '<select id="guestGender" class="btn"><option value="남">남</option><option value="여">여</option></select>' +
+                    '<select id="guestGrade" class="btn"><option value="1학년">1학년</option><option value="2학년">2학년</option><option value="3학년">3학년</option></select>' +
+                  '</div>' +
+                  '<input id="guestInviter" placeholder="초청자(인도한 친구 이름, 선택)" class="btn" style="text-align:left;cursor:text;">' +
+                  '<button class="btn btn-primary" data-action="add-guest">새친구 등록 + 출석</button>'
+                : '') +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      if (m.type === 'settings') {
+        var isAdmin = state.user.role === 'admin';
+        var pastOpen = isPastEditOpen();
+        return (
+          '<div class="modal-backdrop" data-backdrop-close="1">' +
+            '<div class="modal-card" role="dialog" aria-modal="true" aria-label="설정">' +
+              '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+                '<strong>설정</strong>' +
+                '<button class="btn" data-action="close-modal">닫기</button>' +
+              '</div>' +
+              '<div style="font-size:12px;color:var(--text-sub);line-height:1.5;">' +
+                '계정: ' + esc(state.user.email) + ' (' + esc(roleLabel(state.user.role)) + ')<br>' +
+                '단계: ' + esc(state.config.phase) + '단계 · 리비전: v' + esc(state.rev) +
+              '</div>' +
+              (isAdmin
+                ? '<div style="display:flex;flex-direction:column;gap:8px;padding-top:4px;border-top:1px solid var(--grid-line);">' +
+                    '<button class="btn ' + (pastOpen ? 'btn-warn' : 'btn-soft') + '" data-action="toggle-past-edit">' +
+                      '과거 주차 수정: ' + (pastOpen ? '허용 중 (클릭해 잠그기)' : '잠김 (클릭해 10분 허용)') +
+                    '</button>' +
+                    '<button class="btn" data-action="sync-roster">학생 명단 → 반별 탭 동기화</button>' +
+                    '<button class="btn" data-action="toggle-readonly-mode">' +
+                      '운영 모드 전환 (현재: ' + esc(state.config.mode) + ')' +
+                    '</button>' +
+                  '</div>'
+                : '') +
+              '<div style="padding-top:6px;border-top:1px solid var(--grid-line);display:flex;flex-direction:column;gap:6px;">' +
+                '<button class="btn" data-action="clear-device">이 기기 데이터 지우기</button>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      return '';
+    }
+
+    function render() {
+      var root = document.getElementById('app');
+      if (!root) return;
+
+      if (state.user.role === 'none') {
+        root.innerHTML =
+          '<div class="denied-wrap">' +
+            '<h2 style="margin:0;font-size:16px;">출석부 접근 권한이 없습니다</h2>' +
+            '<p style="margin:0;font-size:13px;color:var(--text-sub);line-height:1.5;">' +
+              '현재 로그인 계정(' + esc(state.user.email || '알 수 없음') + ')은 2027 고등부 출석부에 초대되어 있지 않습니다.<br>' +
+              '초대된 구글 계정으로 전환하거나 서기에게 시트 공유 및 ACL 등록을 요청해 주세요.' +
+            '</p>' +
+            (state.auth && state.auth.needsAuth
+              ? '<a class="btn btn-primary" href="' + esc(state.auth.authUrl) + '" target="_top">구글 권한 허용하기</a>'
+              : '') +
+          '</div>';
+        return;
+      }
+
+      var wrap = document.getElementById('gridWrap');
+      var prevScrollLeft = wrap ? wrap.scrollLeft : null;
+      var prevScrollTop = wrap ? wrap.scrollTop : null;
+
+      var displayName = state.user.name
+        ? state.user.name + '(' + (state.user.title || roleLabel(state.user.role)) + ')'
+        : roleLabel(state.user.role);
+
+      root.innerHTML =
+        '<header class="top-bar">' +
+          '<div class="top-row">' +
+            '<div class="brand">' +
+              '<span class="brand-title">고등부 출석부 ' + esc(state.config.year) + (state.config.testMode ? ' [테스트]' : '') + '</span>' +
+              '<span class="user-chip">' + esc(displayName) + '</span>' +
+            '</div>' +
+            renderSaveBadgeHtml() +
+          '</div>' +
+          '<div class="toolbar">' +
+            '<div class="btn-group">' +
+              '<button class="btn btn-soft" data-action="go-today">오늘</button>' +
+              '<button class="btn" data-action="prev-week" aria-label="이전 주">◀</button>' +
+              '<button class="btn" data-action="next-week" aria-label="다음 주">▶</button>' +
+              '<button class="btn" data-action="open-guests">새친구</button>' +
+            '</div>' +
+            '<div class="btn-group">' +
+              '<button class="btn" data-action="open-stats">통계</button>' +
+              '<button class="btn" data-action="open-settings" aria-label="설정">⚙</button>' +
+            '</div>' +
+          '</div>' +
+        '</header>' +
+        renderBannersHtml() +
+        renderGridHtml() +
+        renderModalHtml();
+
+      var newWrap = document.getElementById('gridWrap');
+      if (newWrap && prevScrollLeft !== null) {
+        newWrap.scrollLeft = prevScrollLeft;
+        newWrap.scrollTop = prevScrollTop;
+      }
+    }
+
+    function scheduleFlush() {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(flushPendingQueue, DEBOUNCE_MS);
+    }
+
+    function flushPendingQueue(attempt) {
+      var tryNum = attempt || 0;
+      if (state.offline) {
+        refreshSaveBadgeOnly();
+        return;
+      }
+      var keys = Object.keys(state.pendingMap);
+      if (!keys.length) return;
+
+      // Group changes by classId
+      var byClass = {};
+      keys.forEach(function (k) {
+        var item = state.pendingMap[k];
+        if (!byClass[item.classId]) byClass[item.classId] = [];
+        byClass[item.classId].push(item);
+      });
+
+      Object.keys(byClass).forEach(function (classId) {
+        var batch = byClass[classId];
+        state.savingCount += batch.length;
+        refreshSaveBadgeOnly();
+
+        callGas(
+          'api_setCells',
+          {
+            classId: classId,
+            schema: state.schema,
+            changes: batch.map(function (c) {
+              return { student: c.student, date: c.date, value: c.value, expected: c.expected };
+            }),
+            clientTs: Date.now()
+          },
+          function (res) {
+            state.savingCount = Math.max(0, state.savingCount - batch.length);
+            if (!res || !res.ok) {
+              if (res && res.code === 'LOCKED' && tryNum < 3) {
+                var jitter = 300 + Math.floor(Math.random() * 250);
+                setTimeout(function () { flushPendingQueue(tryNum + 1); }, jitter);
+                return;
+              }
+              // Roll back batch on hard failure
+              batch.forEach(function (c) {
+                var key = c.classId + '|' + c.student + '|' + c.date;
+                delete state.pendingMap[key];
+                var loc = findStudentLocation(c.classId, c.student);
+                var dIdx = state.config.dates.indexOf(c.date);
+                if (loc && dIdx >= 0) setCellBit(c.classId, loc.stuIdx, dIdx, c.expected === 1 ? '1' : '-');
+              });
+              persistOfflineQueue();
+              showToast((res && res.warnings && res.warnings[0]) || '저장에 실패해 이전 값으로 되돌렸습니다.');
+              render();
+              return;
+            }
+
+            var applied = (res.data && res.data.applied) || [];
+            var conflicts = (res.data && res.data.conflicts) || [];
+
+            applied.forEach(function (a) {
+              delete state.pendingMap[classId + '|' + a.student + '|' + a.date];
+            });
+
+            conflicts.forEach(function (cf) {
+              delete state.pendingMap[classId + '|' + cf.student + '|' + cf.date];
+              var loc = findStudentLocation(classId, cf.student);
+              var dIdx = state.config.dates.indexOf(cf.date);
+              if (loc && dIdx >= 0) {
+                setCellBit(classId, loc.stuIdx, dIdx, cf.actual === 1 ? '1' : '-');
+              }
+            });
+
+            if (res.data && res.data.totals) state.totals = res.data.totals;
+            if (res.data && typeof res.data.rev === 'number') state.rev = res.data.rev;
+            if (res.data && res.data.schema) state.schema = res.data.schema;
+            state.lastSavedAt = nowHm();
+            persistOfflineQueue();
+            persistCache();
+
+            if (conflicts.length) {
+              var reason = conflicts[0].reason;
+              showToast(
+                reason === 'LOCKED_WEEK'
+                  ? '지난 주차는 잠겨 있습니다 — 서기에게 요청하세요.'
+                  : '다른 사람이 방금 수정했습니다. 최신 값으로 반영했습니다.'
+              );
+            }
+            render();
+          },
+          function () {
+            state.savingCount = Math.max(0, state.savingCount - batch.length);
+            state.offline = true;
+            persistOfflineQueue();
+            showToast('오프라인 상태입니다. 연결되면 자동 저장됩니다.');
+            refreshSaveBadgeOnly();
+          }
+        );
+      });
+    }
+
+    function handleToggleCell(td) {
+      var classId = td.getAttribute('data-class');
+      var studentId = td.getAttribute('data-student');
+      var stuIdx = Number(td.getAttribute('data-sidx'));
+      var dateStr = td.getAttribute('data-date');
+      var dateIdx = Number(td.getAttribute('data-didx'));
+
+      if (!canWriteClassClient(classId)) {
+        showToast(state.config.mode === '시트전용' ? '시트 전용(읽기 전용) 모드입니다.' : '수정 권한이 없습니다.');
+        return;
+      }
+      if (isDateLocked(dateIdx)) {
+        showToast('지난 주차는 잠겨 있습니다 — 서기에게 요청하세요.');
+        return;
+      }
+
+      var key = classId + '|' + studentId + '|' + dateStr;
+      var currentBit = getCellBit(classId, stuIdx, dateIdx);
+      var nextVal = currentBit === '1' ? null : 1;
+      var nextBit = nextVal === 1 ? '1' : '-';
+
+      var expected = state.pendingMap[key]
+        ? state.pendingMap[key].expected
+        : (currentBit === '1' ? 1 : null);
+
+      setCellBit(classId, stuIdx, dateIdx, nextBit);
+      state.pendingMap[key] = {
+        classId: classId,
+        student: studentId,
+        date: dateStr,
+        value: nextVal,
+        expected: expected
+      };
+      persistOfflineQueue();
+
+      // Immediate optimistic DOM update (zero full re-render lag)
+      td.classList.toggle('is-present', nextVal === 1);
+      td.classList.add('is-pending', 'just-toggled');
+      td.setAttribute('aria-checked', nextVal === 1 ? 'true' : 'false');
+      var inner = td.querySelector('.cell-inner');
+      if (inner) inner.textContent = nextVal === 1 ? '✓' : '';
+      setTimeout(function () { td.classList.remove('just-toggled'); }, 90);
+      if (navigator.vibrate) { try { navigator.vibrate(8); } catch (e) {} }
+
+      refreshSaveBadgeOnly();
+      scheduleFlush();
+    }
+
+    function pollSnapshot() {
+      if (document.hidden || state.offline || state.savingCount > 0 || Object.keys(state.pendingMap).length > 0) {
+        return;
+      }
+      callGas('api_snapshot', { rev: state.rev }, function (res) {
+        if (!res || !res.ok || !res.data || res.data.unchanged) return;
+        state.rev = res.data.rev;
+        state.cells = res.data.cells;
+        state.totals = res.data.totals;
+        state.notes = res.data.notes;
+        state.guests = res.data.guests;
+        state.guestAttendance = res.data.guestAttendance;
+        state.config.pastEditOpenUntil = res.data.pastEditOpenUntil;
+        state.config.mode = res.data.mode;
+        state.schema = res.data.schema;
+        state.warnings = res.warnings || [];
+        persistCache();
+        render();
+      });
+    }
+
+    function bindEvents() {
+      var root = document.getElementById('app');
+
+      root.addEventListener('click', function (e) {
+        if (e.target && e.target.getAttribute && e.target.getAttribute('data-backdrop-close') === '1') {
+          state.modal = null;
+          render();
+          return;
+        }
+        var target = e.target.closest('[data-action]');
+        if (!target) return;
+        var action = target.getAttribute('data-action');
+
+        if (action === 'toggle-cell') {
+          handleToggleCell(target);
+        } else if (action === 'go-today') {
+          scrollToWeek(state.config.anchorDate, { center: true, pulse: true });
+        } else if (action === 'prev-week') {
+          stepWeek(-1);
+        } else if (action === 'next-week') {
+          stepWeek(1);
+        } else if (action === 'open-note') {
+          state.modal = {
+            type: 'note',
+            classId: target.getAttribute('data-class'),
+            studentId: target.getAttribute('data-student'),
+            name: target.getAttribute('data-name'),
+            date: state.activeDate || state.config.anchorDate
+          };
+          render();
+        } else if (action === 'save-note') {
+          var dateEl = document.getElementById('noteDateSelect');
+          var textEl = document.getElementById('noteTextarea');
+          var m = state.modal;
+          if (!m || !dateEl || !textEl) return;
+          callGas(
+            'api_setNote',
+            { classId: m.classId, student: m.studentId, studentName: m.name, date: dateEl.value, note: textEl.value },
+            function (res) {
+              if (!res || !res.ok) {
+                showToast((res && res.warnings && res.warnings[0]) || '메모 저장 실패');
+                return;
+              }
+              state.notes[res.data.key] = res.data.note;
+              state.rev = res.data.rev;
+              state.modal = null;
+              showToast('메모를 저장했습니다.');
+              render();
+            }
+          );
+        } else if (action === 'open-guests') {
+          state.modal = { type: 'guests', date: state.activeDate || state.config.anchorDate };
+          render();
+        } else if (action === 'toggle-guest') {
+          var gid = target.getAttribute('data-gid');
+          var gname = target.getAttribute('data-gname');
+          var gDate = (state.modal && state.modal.date) || state.activeDate || state.config.anchorDate;
+          callGas('api_toggleGuestAttendance', { guestId: gid, name: gname, date: gDate }, function (res) {
+            if (!res || !res.ok) {
+              showToast((res && res.warnings && res.warnings[0]) || '새친구 출석 저장 실패');
+              return;
+            }
+            state.guestAttendance = res.data.guestAttendance;
+            state.totals = res.data.totals;
+            state.rev = res.data.rev;
+            showToast(res.data.present ? gname + ' 방문 체크됨' : gname + ' 방문 해제됨');
+            render();
+          });
+        } else if (action === 'add-guest') {
+          var gNameInput = document.getElementById('guestName');
+          var gGenderInput = document.getElementById('guestGender');
+          var gGradeInput = document.getElementById('guestGrade');
+          var gInviterInput = document.getElementById('guestInviter');
+          var nameVal = gNameInput ? gNameInput.value.trim() : '';
+          if (!nameVal) { showToast('새친구 이름을 입력해 주세요.'); return; }
+          var dVal = (state.modal && state.modal.date) || state.activeDate || state.config.anchorDate;
+          callGas(
+            'api_addGuest',
+            { name: nameVal, gender: gGenderInput.value, grade: gGradeInput.value, inviter: gInviterInput.value.trim(), date: dVal },
+            function (res) {
+              if (!res || !res.ok) {
+                showToast((res && res.warnings && res.warnings[0]) || '새친구 등록 실패');
+                return;
+              }
+              state.guests = res.data.guests;
+              state.guestAttendance = res.data.guestAttendance;
+              state.totals = res.data.totals;
+              state.rev = res.data.rev;
+              showToast(nameVal + ' 새친구를 등록했습니다.');
+              render();
+            }
+          );
+        } else if (action === 'open-stats') {
+          var stDate = state.activeDate || state.config.anchorDate;
+          state.modal = { type: 'stats', date: stDate, preview: null };
+          render();
+          callGas('api_previewWeekly', { date: stDate }, function (res) {
+            if (res && res.ok && state.modal && state.modal.type === 'stats') {
+              state.modal.preview = res.data;
+              render();
+            }
+          });
+        } else if (action === 'close-stats' || action === 'close-modal') {
+          state.modal = null;
+          render();
+        } else if (action === 'copy-weekly') {
+          var box = document.getElementById('weeklyCopyBox');
+          if (box && navigator.clipboard) {
+            navigator.clipboard.writeText(box.textContent).then(
+              function () { showToast('주별 출석부 요약을 복사했습니다.'); },
+              function () { showToast('복사에 실패했습니다. 직접 선택해 복사해 주세요.'); }
+            );
+          }
+        } else if (action === 'open-settings') {
+          state.modal = { type: 'settings' };
+          render();
+        } else if (action === 'toggle-past-edit' || action === 'lock-past') {
+          var nextOpen = action === 'lock-past' ? false : !isPastEditOpen();
+          callGas('api_setConfig', { key: 'pastEditOpen', value: nextOpen }, function (res) {
+            if (!res || !res.ok) { showToast('설정 변경 실패'); return; }
+            state.config.pastEditOpenUntil = res.data.config.pastEditOpenUntil;
+            state.rev = res.data.config.rev;
+            showToast(nextOpen ? '과거 주차 수정을 10분간 허용했습니다.' : '과거 주차 수정을 다시 잠갔습니다.');
+            render();
+          });
+        } else if (action === 'toggle-readonly-mode') {
+          var nextMode = state.config.mode === '시트전용' ? '정상' : '시트전용';
+          callGas('api_setConfig', { key: 'mode', value: nextMode }, function (res) {
+            if (!res || !res.ok) { showToast('모드 전환 실패'); return; }
+            state.config.mode = res.data.config.mode;
+            state.rev = res.data.config.rev;
+            showToast('운영 모드를 [' + state.config.mode + ']으로 변경했습니다.');
+            render();
+          });
+        } else if (action === 'sync-roster') {
+          showToast('명단 동기화를 실행 중…');
+          callGas('api_syncRoster', undefined, function (res) {
+            if (!res || !res.ok) {
+              showToast((res && res.warnings && res.warnings[0]) || '명단 동기화 실패');
+              return;
+            }
+            showToast('명단 동기화 완료 — 화면을 새로고침합니다.');
+            callGas('api_bootstrap', { w: state.activeDate }, function (b) {
+              if (b && b.ok && b.data) {
+                state.classes = b.data.classes;
+                state.cells = b.data.cells;
+                state.totals = b.data.totals;
+                state.rev = b.data.rev;
+                state.schema = b.data.schema;
+                state.warnings = b.warnings || [];
+                state.modal = null;
+                render();
+              }
+            });
+          });
+        } else if (action === 'clear-device') {
+          clearLocalDeviceData();
+        } else if (action === 'flush-queue') {
+          flushPendingQueue(0);
+        }
+      });
+
+      root.addEventListener('change', function (e) {
+        if (e.target && e.target.id === 'noteDateSelect' && state.modal && state.modal.type === 'note') {
+          state.modal.date = e.target.value;
+          render();
+        } else if (e.target && e.target.id === 'statsDateSelect' && state.modal && state.modal.type === 'stats') {
+          state.modal.date = e.target.value;
+          state.modal.preview = null;
+          render();
+          callGas('api_previewWeekly', { date: e.target.value }, function (res) {
+            if (res && res.ok && state.modal && state.modal.type === 'stats') {
+              state.modal.preview = res.data;
+              render();
+            }
+          });
+        }
+      });
+
+      // Desktop keyboard accessibility (6.10: arrows, Space, Enter, Home/End, t)
+      root.addEventListener('keydown', function (e) {
+        if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')) {
+          return;
+        }
+        if (e.key === 'Escape' && state.modal) {
+          state.modal = null;
+          render();
+          return;
+        }
+        if (e.key === 't' || e.key === 'T') {
+          scrollToWeek(state.config.anchorDate, { center: true, pulse: true });
+          return;
+        }
+        var td = e.target && e.target.closest ? e.target.closest('td.att-cell') : null;
+        if (!td) return;
+
+        if (e.key === ' ' || e.code === 'Space') {
+          e.preventDefault();
+          handleToggleCell(td);
+        } else if (e.key === 'Enter' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          moveFocus(td, 1, 0);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          moveFocus(td, -1, 0);
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          moveFocus(td, 0, 1);
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          moveFocus(td, 0, -1);
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          scrollToWeek(state.config.dates[0], { center: false });
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          scrollToWeek(state.config.dates[state.config.dates.length - 1], { center: false });
+        }
+      });
+
+      window.addEventListener('online', function () {
+        state.offline = false;
+        showToast('네트워크가 복구되었습니다.');
+        refreshSaveBadgeOnly();
+        flushPendingQueue(0);
+      });
+      window.addEventListener('offline', function () {
+        state.offline = true;
+        showToast('오프라인 상태입니다. 변경사항은 기기에 임시 보관됩니다.');
+        refreshSaveBadgeOnly();
+      });
+      window.addEventListener('resize', function () {
+        if (state.activeDate) scrollToWeek(state.activeDate, { center: true, instant: true });
+      });
+    }
+
+    function moveFocus(td, dRow, dCol) {
+      var curRow = td.parentElement;
+      var rows = Array.prototype.slice.call(document.querySelectorAll('tr.student-row'));
+      var rIdx = rows.indexOf(curRow);
+      var cIdx = Number(td.getAttribute('data-didx'));
+      var nextRow = rows[rIdx + dRow];
+      if (!nextRow) return;
+      var target = nextRow.querySelector('td.att-cell[data-didx="' + (cIdx + dCol) + '"]');
+      if (target) target.focus();
+    }
+
+    function init() {
+      loadOfflineQueue();
+      state.activeDate = state.requestedWeek && state.config.dates.indexOf(state.requestedWeek) >= 0
+        ? state.requestedWeek
+        : (state.config.anchorDate || (state.config.dates[0] || ''));
+      state.lastSavedAt = nowHm();
+      persistCache();
+      render();
+      bindEvents();
+
+      if (state.user.role !== 'none' && state.activeDate) {
+        setTimeout(function () {
+          scrollToWeek(state.activeDate, { center: true, instant: true });
+        }, 40);
+      }
+
+      // Check URL ?w= via google.script.url if available
+      try {
+        if (typeof google !== 'undefined' && google.script && google.script.url) {
+          google.script.url.getLocation(function (loc) {
+            var w = loc && loc.parameter && loc.parameter.w;
+            if (w && state.config.dates.indexOf(w) >= 0) {
+              scrollToWeek(w, { center: true });
+            }
+          });
+        }
+      } catch (e) {}
+
+      pollTimer = setInterval(pollSnapshot, POLL_MS);
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', init);
+    } else {
+      init();
+    }
+  })();
+</script>

@@ -1,0 +1,197 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const ROOT = path.resolve(__dirname, '..');
+
+function loadPureContext() {
+  const code = fs.readFileSync(path.join(ROOT, 'src/lib/pure.gs'), 'utf8');
+  const ctx = { console };
+  vm.createContext(ctx);
+  vm.runInContext(code, ctx, { filename: 'src/lib/pure.gs' });
+  return ctx;
+}
+
+const pure = loadPureContext();
+
+test('sundaysOfYear(2027) returns 52 Sundays from 2027-01-03 to 2027-12-26', () => {
+  const sundays = pure.sundaysOfYear(2027);
+  assert.equal(sundays.length, 52);
+  assert.equal(sundays[0], '2027-01-03');
+  assert.equal(sundays[51], '2027-12-26');
+});
+
+test('serviceDatesOfYear(2027, ["2027-12-25"]) returns 53 sorted dates including Christmas', () => {
+  const dates = pure.serviceDatesOfYear(2027, ['2027-12-25']);
+  assert.equal(dates.length, 53);
+  assert.equal(dates[0], '2027-01-03');
+  assert.equal(dates[51], '2027-12-25');
+  assert.equal(dates[52], '2027-12-26');
+  assert.equal(pure.dateToColumn(dates, '2027-03-07'), 14); // E=5 + 9
+  assert.equal(pure.dateToColumn(dates, '2027-12-25'), 56); // BD
+  assert.equal(pure.dateToColumn(dates, '2027-12-26'), 57); // BE
+  assert.equal(pure.columnToA1(5), 'E');
+  assert.equal(pure.columnToA1(57), 'BE');
+  assert.equal(pure.columnToA1(58), 'BF');
+  assert.equal(pure.columnToA1(59), 'BG');
+});
+
+test('pure 2-state encodeRow/decodeRow normalizes TRUE to 1 and empty/FALSE to -', () => {
+  const bits = pure.encodeRow([true, null, '', false, 'FALSE', 'TRUE', 1, 0]);
+  assert.equal(bits, '1----11-');
+  assert.deepEqual(Array.from(pure.decodeRow(bits)), [1, null, null, null, null, 1, 1, null]);
+});
+
+test('resolveRole handles admin, teacher_all, teacher, viewer, none, and unregistered editor block', () => {
+  const acl = [
+    { email: 'admin@example.com', role: 'admin', assignedClasses: ['ALL'] },
+    { email: 'staff1@example.com', role: 'teacher_all', assignedClasses: ['ALL'] },
+    { email: 'teacher1@example.com', role: 'teacher', assignedClasses: ['2-1'] },
+    { email: 'pastor@example.com', role: 'viewer', assignedClasses: [] }
+  ];
+  const owner = 'admin@example.com';
+  const editors = ['staff1@example.com', 'teacher1@example.com', 'unlisted-editor@example.com'];
+  const viewers = ['pastor@example.com', 'readonly@example.com'];
+
+  assert.equal(pure.resolveRole('admin@example.com', acl, editors, viewers, owner), 'admin');
+  assert.equal(pure.resolveRole('staff1@example.com', acl, editors, viewers, owner), 'teacher_all');
+  assert.equal(pure.resolveRole('teacher1@example.com', acl, editors, viewers, owner), 'teacher');
+  assert.equal(pure.resolveRole('pastor@example.com', acl, editors, viewers, owner), 'viewer');
+  assert.equal(pure.resolveRole('readonly@example.com', acl, editors, viewers, owner), 'viewer');
+  assert.equal(pure.resolveRole('stranger@example.com', acl, editors, viewers, owner), 'none');
+  assert.equal(pure.resolveRole('', acl, editors, viewers, owner), 'none');
+
+  // v1.6 rule: sheet editor NOT in ACL is downgraded to viewer with unregisteredEditor flag
+  const unlisted = pure.resolveRoleDetail('unlisted-editor@example.com', acl, editors, viewers, owner);
+  assert.equal(unlisted.role, 'viewer');
+  assert.equal(unlisted.unregisteredEditor, true);
+
+  // ACL has teacher_all, but user was NOT invited to sheet -> downgraded to none
+  const noSheetAcl = [{ email: 'uninvited@example.com', role: 'teacher_all' }];
+  assert.equal(pure.resolveRole('uninvited@example.com', noSheetAcl, editors, viewers, owner), 'none');
+});
+
+test('canWriteClass enforces role and assigned class limits', () => {
+  assert.equal(pure.canWriteClass('admin', ['ALL'], '2-1'), true);
+  assert.equal(pure.canWriteClass('teacher_all', ['ALL'], '3-2'), true);
+  assert.equal(pure.canWriteClass('teacher', ['2-1'], '2-1'), true);
+  assert.equal(pure.canWriteClass('teacher', ['2-1'], '2-2'), false);
+  assert.equal(pure.canWriteClass('viewer', ['ALL'], '2-1'), false);
+  assert.equal(pure.canWriteClass('none', [], '2-1'), false);
+});
+
+test('findAnchorDate and isLockedWeek boundary checks (lockWeeks=2 + admin temporary unlock)', () => {
+  const dates = pure.serviceDatesOfYear(2027, ['2027-12-25']);
+  assert.equal(pure.findAnchorDate(dates, '2026-12-20'), '2027-01-03');
+  assert.equal(pure.findAnchorDate(dates, '2027-03-07'), '2027-03-07');
+  assert.equal(pure.findAnchorDate(dates, '2027-03-10'), '2027-03-07');
+
+  // On 2027-03-10, anchor is 2027-03-07: 03-07, 02-28, 02-21 editable; 02-14 locked
+  assert.equal(pure.isLockedWeek('2027-03-10', '2027-03-07', 2, dates), false);
+  assert.equal(pure.isLockedWeek('2027-03-10', '2027-02-21', 2, dates), false);
+  assert.equal(pure.isLockedWeek('2027-03-10', '2027-02-14', 2, dates), true);
+  assert.equal(pure.isLockedWeek('2027-03-10', '2027-03-14', 2, dates), false); // future ok
+
+  // Admin temporary unlock overrides past lock while nowIso < pastEditOpenUntilIso
+  assert.equal(
+    pure.isLockedWeek('2027-03-10', '2027-01-03', 2, dates, '2027-03-10T10:15:00+09:00', '2027-03-10T10:10:00+09:00'),
+    false
+  );
+  assert.equal(
+    pure.isLockedWeek('2027-03-10', '2027-01-03', 2, dates, '2027-03-10T10:15:00+09:00', '2027-03-10T10:20:00+09:00'),
+    true
+  );
+});
+
+test('computeHeaderFingerprint changes when a column is inserted', () => {
+  const d1 = ['2027-01-03', '2027-01-10'];
+  const fp1 = pure.computeHeaderFingerprint([{ id: '1-1', dates: d1, sumCol: 7, idCol: 8 }]);
+  const fp2 = pure.computeHeaderFingerprint([{ id: '1-1', dates: d1, sumCol: 8, idCol: 9 }]);
+  assert.match(fp1, /^v1:[0-9a-f]{8}$/);
+  assert.notEqual(fp1, fp2);
+});
+
+test('computeTotals computes class, grade, weekly, jeondo, top10, and 3-week streak', () => {
+  const dates = ['2027-01-03', '2027-01-10', '2027-01-17'];
+  const classes = [
+    {
+      id: '2-1',
+      label: '2학년 1반',
+      students: [
+        { id: 'S0001', name: '김가명', active: true },
+        { id: 'S0002', name: '이가명', active: true }
+      ]
+    },
+    {
+      id: '3-1',
+      label: '3학년 1반',
+      students: [{ id: 'S0003', name: '박가명', active: true }]
+    }
+  ];
+  const cells = {
+    '2-1': ['111', '1-1'],
+    '3-1': ['-11']
+  };
+  const totals = pure.computeTotals(classes, cells, dates, { '2027-01-17': 2 }, '2027-01-17');
+  assert.deepEqual(Array.from(totals.byWeek), [2, 2, 3]);
+  assert.deepEqual(Array.from(totals.byGrade.g2), [2, 1, 2]);
+  assert.deepEqual(Array.from(totals.byGrade.g3), [0, 1, 1]);
+  assert.deepEqual(Array.from(totals.jeondoByWeek), [0, 0, 2]);
+  assert.equal(totals.totalStudents, 3);
+  assert.equal(totals.streak3Count, 1);
+  assert.equal(totals.top10[0].id, 'S0001');
+  assert.equal(totals.top10[0].count, 3);
+});
+
+test('computeWeeklyTargetCoords matches 2026 measured layout and rejects drifted layout', () => {
+  const headerRow = ['', '', '', '2026-01-04', '', '', '2026-01-11'];
+  const aCol = new Array(35).fill('');
+  aCol[32] = '고등부'; // Row 33 (1-based)
+
+  const ok = pure.computeWeeklyTargetCoords(headerRow, aCol, '2026-01-04', { headerRow: 2, deptRow: 33, colStep: 3 });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.address.g1, 'D32');
+  assert.equal(ok.address.g2, 'D33');
+  assert.equal(ok.address.g3, 'D34');
+
+  const drifted = pure.computeWeeklyTargetCoords(headerRow, aCol, '2026-01-04', { headerRow: 2, deptRow: 30, colStep: 3 });
+  assert.equal(drifted.ok, false);
+  assert.equal(drifted.code, 'WEEKLY_SCHEMA');
+
+  const noDate = pure.computeWeeklyTargetCoords(headerRow, aCol, '2026-02-01', { headerRow: 2, deptRow: 33, colStep: 3 });
+  assert.equal(noDate.ok, false);
+  assert.equal(noDate.code, 'WEEKLY_NO_DATE');
+});
+
+test('sanitizeJsonForHtml escapes script closing tags', () => {
+  const safe = pure.sanitizeJsonForHtml({ name: '</script><script>alert(1)</script>' });
+  assert.equal(safe.includes('</script>'), false);
+  assert.equal(safe.includes('\\u003c/script\\u003e'), true);
+});
+
+test('all GAS .gs files and inline HTML scripts parse without syntax errors', () => {
+  const gsFiles = [
+    'src/lib/pure.gs',
+    'src/Auth.gs',
+    'src/Sheet.gs',
+    'src/Stats.gs',
+    'src/Migrate.gs',
+    'src/Code.gs'
+  ];
+  for (const rel of gsFiles) {
+    const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.doesNotThrow(() => new vm.Script(src, { filename: rel }), `Syntax error in ${rel}`);
+  }
+
+  const htmlScriptFiles = ['src/ui/stats.html', 'src/ui/app.html', 'landing/index.html'];
+  for (const rel of htmlScriptFiles) {
+    const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    const matches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    assert.ok(matches.length > 0, `Expected <script> block in ${rel}`);
+    for (const m of matches) {
+      assert.doesNotThrow(() => new vm.Script(m[1], { filename: rel }), `JS syntax error in ${rel}`);
+    }
+  }
+});

@@ -1,0 +1,421 @@
+/**
+ * Pure domain functions for 2027 고등부 출석부 GAS WebApp.
+ * Zero Google Apps Script runtime dependencies so Node unit tests can load via vm.
+ */
+
+function pad2_(n) {
+  return n < 10 ? '0' + n : String(n);
+}
+
+/**
+ * Format a Date or YYYY-MM-DD string to YYYY-MM-DD (timezone-safe for Date objects via UTC/local).
+ */
+function formatYmd(input, tzOffsetMinutes) {
+  if (!input) return '';
+  if (typeof input === 'string') {
+    var trimmed = input.trim();
+    var m = trimmed.match(/^(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})/);
+    if (m) return m[1] + '-' + pad2_(Number(m[2])) + '-' + pad2_(Number(m[3]));
+    return trimmed;
+  }
+  if (Object.prototype.toString.call(input) === '[object Date]' && !isNaN(input.getTime())) {
+    var offset = typeof tzOffsetMinutes === 'number' ? tzOffsetMinutes : 9 * 60; // Asia/Seoul default
+    var shifted = new Date(input.getTime() + offset * 60000);
+    return (
+      shifted.getUTCFullYear() +
+      '-' +
+      pad2_(shifted.getUTCMonth() + 1) +
+      '-' +
+      pad2_(shifted.getUTCDate())
+    );
+  }
+  return String(input);
+}
+
+/**
+ * Return all Sunday dates (YYYY-MM-DD) for a given year.
+ */
+function sundaysOfYear(year) {
+  var result = [];
+  var d = new Date(Date.UTC(year, 0, 1));
+  while (d.getUTCFullYear() === year) {
+    if (d.getUTCDay() === 0) {
+      result.push(
+        d.getUTCFullYear() + '-' + pad2_(d.getUTCMonth() + 1) + '-' + pad2_(d.getUTCDate())
+      );
+    }
+    d.setUTCDate(d.getUTCDate() + 1);
+  }
+  return result;
+}
+
+/**
+ * Return sorted, deduplicated service dates (all Sundays + optional extra service dates like 2027-12-25).
+ */
+function serviceDatesOfYear(year, extraDates) {
+  var set = {};
+  var sundays = sundaysOfYear(year);
+  for (var i = 0; i < sundays.length; i++) set[sundays[i]] = true;
+  if (Array.isArray(extraDates)) {
+    for (var j = 0; j < extraDates.length; j++) {
+      var ymd = formatYmd(extraDates[j]);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(ymd)) set[ymd] = true;
+    }
+  }
+  return Object.keys(set).sort();
+}
+
+/**
+ * Map a YYYY-MM-DD date string to its 1-based sheet column index (default E = 5).
+ */
+function dateToColumn(dates, targetDateStr, startCol) {
+  var base = typeof startCol === 'number' ? startCol : 5;
+  var idx = dates.indexOf(targetDateStr);
+  return idx < 0 ? -1 : base + idx;
+}
+
+/**
+ * Convert 1-based column number to A1 column letters (1 -> A, 5 -> E, 57 -> BE).
+ */
+function columnToA1(colIndex1Based) {
+  var n = colIndex1Based;
+  var out = '';
+  while (n > 0) {
+    var rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+/**
+ * Pure 2-state cell normalization:
+ *   TRUE / 1 / '1' / 'TRUE' -> 1 (출석)
+ *   anything else (empty, null, false, 'FALSE', '-') -> null (미기록)
+ */
+function normalizeCellValue(raw) {
+  if (raw === true || raw === 1 || raw === '1') return 1;
+  if (typeof raw === 'string' && raw.trim().toUpperCase() === 'TRUE') return 1;
+  return null;
+}
+
+/**
+ * Encode a row of attendance values into a compact pure 2-state bitstring ('1' or '-').
+ */
+function encodeRow(values) {
+  var chars = new Array(values.length);
+  for (var i = 0; i < values.length; i++) {
+    chars[i] = normalizeCellValue(values[i]) === 1 ? '1' : '-';
+  }
+  return chars.join('');
+}
+
+/**
+ * Decode a pure 2-state bitstring back into an array of (1 | null).
+ */
+function decodeRow(bits) {
+  var str = String(bits || '');
+  var out = new Array(str.length);
+  for (var i = 0; i < str.length; i++) {
+    out[i] = str.charAt(i) === '1' ? 1 : null;
+  }
+  return out;
+}
+
+/**
+ * Resolve effective role and metadata per v1.6 ACL + sheet permission rules:
+ * - ACL admin/teacher/teacher_all require sheet editor/owner permission; otherwise downgrade to viewer/none.
+ * - Unregistered sheet editors (not in ACL) are downgraded to 'viewer' with unregisteredEditor=true (write blocked).
+ */
+function resolveRoleDetail(email, acl, editors, viewers, owner) {
+  if (!email || !String(email).trim()) {
+    return { role: 'none', hit: null, isEditor: false, isViewer: false, unregisteredEditor: false };
+  }
+  var e = String(email).trim().toLowerCase();
+  var ownerLow = owner ? String(owner).trim().toLowerCase() : '';
+  var editorSet = {};
+  var viewerSet = {};
+  var i;
+  for (i = 0; i < (editors || []).length; i++) {
+    if (editors[i]) editorSet[String(editors[i]).trim().toLowerCase()] = true;
+  }
+  for (i = 0; i < (viewers || []).length; i++) {
+    if (viewers[i]) viewerSet[String(viewers[i]).trim().toLowerCase()] = true;
+  }
+
+  var isEditor = e === ownerLow || Boolean(editorSet[e]);
+  var isViewer = isEditor || Boolean(viewerSet[e]);
+
+  var hit = null;
+  for (i = 0; i < (acl || []).length; i++) {
+    var row = acl[i];
+    if (row && row.email && String(row.email).trim().toLowerCase() === e) {
+      hit = row;
+      break;
+    }
+  }
+
+  if (hit) {
+    var aclRole = String(hit.role || '').trim().toLowerCase();
+    if (aclRole === 'admin' || aclRole === 'teacher' || aclRole === 'teacher_all') {
+      return {
+        role: isEditor ? aclRole : isViewer ? 'viewer' : 'none',
+        hit: hit,
+        isEditor: isEditor,
+        isViewer: isViewer,
+        unregisteredEditor: false
+      };
+    }
+    return {
+      role: isViewer ? 'viewer' : 'none',
+      hit: hit,
+      isEditor: isEditor,
+      isViewer: isViewer,
+      unregisteredEditor: false
+    };
+  }
+
+  return {
+    role: isViewer ? 'viewer' : 'none',
+    hit: null,
+    isEditor: isEditor,
+    isViewer: isViewer,
+    unregisteredEditor: isEditor
+  };
+}
+
+/**
+ * Convenience wrapper returning only the role string.
+ */
+function resolveRole(email, acl, editors, viewers, owner) {
+  return resolveRoleDetail(email, acl, editors, viewers, owner).role;
+}
+
+/**
+ * Parse assigned classes field (e.g. "전체", "1-1, 1-2", "2-1").
+ */
+function parseAssignedClasses(raw) {
+  var s = String(raw || '').trim();
+  if (!s || s === '전체' || s.toUpperCase() === 'ALL') return ['ALL'];
+  return s
+    .split(/[,/\s]+/)
+    .map(function (x) { return x.trim(); })
+    .filter(Boolean);
+}
+
+/**
+ * Check if a user role + assignedClasses may write to classId.
+ */
+function canWriteClass(role, assignedClasses, classId) {
+  if (role === 'admin' || role === 'teacher_all') return true;
+  if (role === 'teacher') {
+    var list = Array.isArray(assignedClasses) ? assignedClasses : parseAssignedClasses(assignedClasses);
+    return list.indexOf('ALL') >= 0 || list.indexOf(classId) >= 0;
+  }
+  return false;
+}
+
+/**
+ * Find the "today / most recent service date" anchor column.
+ * - If todayStr is in dates -> todayStr
+ * - Else latest date <= todayStr
+ * - If todayStr is earlier than dates[0] -> dates[0]
+ */
+function findAnchorDate(dates, todayStr) {
+  if (!dates || !dates.length) return '';
+  if (dates.indexOf(todayStr) >= 0) return todayStr;
+  var latest = '';
+  for (var i = 0; i < dates.length; i++) {
+    if (dates[i] <= todayStr) latest = dates[i];
+    else break;
+  }
+  return latest || dates[0];
+}
+
+/**
+ * Determine whether targetDateStr is locked for editing.
+ * Allowed window: anchorDate and up to `lockWeeks` previous service dates (or 7 * lockWeeks days if dates omitted).
+ * Future dates relative to anchorDate are NOT past-locked.
+ */
+function isLockedWeek(todayStr, targetDateStr, lockWeeks, dates, pastEditOpenUntilIso, nowIso) {
+  var limit = typeof lockWeeks === 'number' && !isNaN(lockWeeks) ? lockWeeks : 2;
+  if (pastEditOpenUntilIso && nowIso && String(nowIso) < String(pastEditOpenUntilIso)) {
+    return false;
+  }
+  if (Array.isArray(dates) && dates.length > 0) {
+    var anchor = findAnchorDate(dates, todayStr);
+    var anchorIdx = dates.indexOf(anchor);
+    var targetIdx = dates.indexOf(targetDateStr);
+    if (anchorIdx < 0 || targetIdx < 0) return false;
+    // Future weeks or within [anchorIdx - limit, anchorIdx] are editable
+    return targetIdx < anchorIdx - limit;
+  }
+  // Fallback calendar diff (days)
+  var tToday = Date.parse(todayStr + 'T00:00:00Z');
+  var tTarget = Date.parse(targetDateStr + 'T00:00:00Z');
+  if (isNaN(tToday) || isNaN(tTarget)) return false;
+  var diffDays = Math.floor((tToday - tTarget) / 86400000);
+  return diffDays > limit * 7;
+}
+
+/**
+ * Compute deterministic schema fingerprint (FNV-1a 32-bit hex) over class headers.
+ */
+function computeHeaderFingerprint(classSpecs) {
+  var parts = [];
+  for (var i = 0; i < classSpecs.length; i++) {
+    var c = classSpecs[i];
+    parts.push(
+      c.id +
+        '|' +
+        (c.dates || []).join(',') +
+        '|sum:' +
+        c.sumCol +
+        '|id:' +
+        c.idCol
+    );
+  }
+  var str = parts.join('||');
+  var h = 2166136261;
+  for (var j = 0; j < str.length; j++) {
+    h ^= str.charCodeAt(j);
+    h = (h + (h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24)) >>> 0;
+  }
+  return 'v1:' + ('00000000' + h.toString(16)).slice(-8);
+}
+
+/**
+ * Compute weekly, class, grade, top-10, and 3-week streak summaries from pure 2-state bitstrings.
+ */
+function computeTotals(classes, cellsByClass, dates, guestCountByDate, anchorDateStr) {
+  var dateCount = dates.length;
+  var byClass = {};
+  var byGrade = { g1: new Array(dateCount).fill(0), g2: new Array(dateCount).fill(0), g3: new Array(dateCount).fill(0) };
+  var byWeek = new Array(dateCount).fill(0);
+  var jeondoByWeek = new Array(dateCount).fill(0);
+  var studentStats = [];
+  var totalActiveStudents = 0;
+
+  var anchorIdx = anchorDateStr ? dates.indexOf(anchorDateStr) : -1;
+  var streak3Count = 0;
+
+  for (var d = 0; d < dateCount; d++) {
+    jeondoByWeek[d] = Number((guestCountByDate && guestCountByDate[dates[d]]) || 0);
+  }
+
+  for (var ci = 0; ci < classes.length; ci++) {
+    var cls = classes[ci];
+    var classTotals = new Array(dateCount).fill(0);
+    var bitsList = (cellsByClass && cellsByClass[cls.id]) || [];
+    var gradeKey = 'g' + String(cls.id).charAt(0);
+    var students = cls.students || [];
+
+    for (var si = 0; si < students.length; si++) {
+      var st = students[si];
+      if (!st || !st.id) continue;
+      if (st.active !== false) totalActiveStudents++;
+      var bits = bitsList[si] || '';
+      var count = 0;
+      for (var w = 0; w < dateCount; w++) {
+        if (bits.charAt(w) === '1') {
+          classTotals[w]++;
+          byWeek[w]++;
+          if (byGrade[gradeKey]) byGrade[gradeKey][w]++;
+          count++;
+        }
+      }
+      var hasStreak3 = false;
+      if (anchorIdx >= 2) {
+        hasStreak3 =
+          bits.charAt(anchorIdx) === '1' &&
+          bits.charAt(anchorIdx - 1) === '1' &&
+          bits.charAt(anchorIdx - 2) === '1';
+        if (hasStreak3) streak3Count++;
+      }
+      studentStats.push({
+        id: st.id,
+        name: st.name,
+        classId: cls.id,
+        classLabel: cls.label,
+        count: count,
+        streak3: hasStreak3
+      });
+    }
+    byClass[cls.id] = classTotals;
+  }
+
+  studentStats.sort(function (a, b) {
+    if (b.count !== a.count) return b.count - a.count;
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  });
+
+  return {
+    byClass: byClass,
+    byGrade: byGrade,
+    byWeek: byWeek,
+    jeondoByWeek: jeondoByWeek,
+    totalStudents: totalActiveStudents,
+    top10: studentStats.slice(0, 10),
+    streak3Count: streak3Count
+  };
+}
+
+/**
+ * Pure coordinate resolver for 공용 `교회학교 주별 출석부` (R11 fingerprint validation).
+ */
+function computeWeeklyTargetCoords(headerRowValues, aColValues, targetDateStr, expectedLayout) {
+  if (!expectedLayout || !expectedLayout.deptRow || !expectedLayout.headerRow) {
+    return { ok: false, code: 'WEEKLY_SCHEMA', hint: '주별 시트 레이아웃 미측정 — 먼저 측정 메뉴를 실행하세요.' };
+  }
+  var base = -1;
+  for (var r = 0; r < aColValues.length; r++) {
+    if (String(aColValues[r] || '').trim() === '고등부') {
+      base = r + 1;
+      break;
+    }
+  }
+  if (base < 0) {
+    return { ok: false, code: 'WEEKLY_SCHEMA', hint: 'A열에서 고등부 행을 찾지 못했습니다.' };
+  }
+  if (base !== Number(expectedLayout.deptRow)) {
+    return { ok: false, code: 'WEEKLY_SCHEMA', hint: '고등부 행 위치가 변경되었습니다(재측정 필요).' };
+  }
+  var colIdx = -1;
+  for (var c = 0; c < headerRowValues.length; c++) {
+    if (formatYmd(headerRowValues[c]) === targetDateStr) {
+      colIdx = c + 1;
+      break;
+    }
+  }
+  if (colIdx < 0) {
+    return { ok: false, code: 'WEEKLY_NO_DATE', hint: '주별 출석부에서 해당 날짜 열을 찾지 못했습니다.' };
+  }
+  var colA1 = columnToA1(colIdx);
+  var jeondoA1 = columnToA1(colIdx + 1);
+  return {
+    ok: true,
+    code: 'OK',
+    presentCol: colIdx,
+    jeondoCol: colIdx + 1,
+    memoCol: colIdx + 2,
+    rows: { g1: base - 1, g2: base, g3: base + 1, total: base + 2 },
+    address: {
+      g1: colA1 + (base - 1),
+      g2: colA1 + base,
+      g3: colA1 + (base + 1),
+      total: colA1 + (base + 2),
+      jeondoG1: jeondoA1 + (base - 1)
+    }
+  };
+}
+
+/**
+ * Safely serialize JSON for inline <script> injection inside HtmlService templates.
+ */
+function sanitizeJsonForHtml(obj) {
+  return JSON.stringify(obj)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}

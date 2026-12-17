@@ -1,0 +1,106 @@
+name: Deploy Apps Script (clasp)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - ".claspignore"
+      - ".github/workflows/deploy-gas.yml"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Deployment target (prod or test)"
+        required: true
+        default: "prod"
+        type: choice
+        options:
+          - prod
+          - test
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check required clasp secrets
+        id: check
+        env:
+          TARGET: ${{ inputs.target || 'prod' }}
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+          SCRIPT_ID_PROD: ${{ secrets.GAS_SCRIPT_ID_PROD }}
+          DEPLOY_ID_PROD: ${{ secrets.GAS_DEPLOYMENT_ID_PROD }}
+          SCRIPT_ID_TEST: ${{ secrets.GAS_SCRIPT_ID_TEST }}
+          DEPLOY_ID_TEST: ${{ secrets.GAS_DEPLOYMENT_ID_TEST }}
+        run: |
+          if [ "$TARGET" = "test" ]; then
+            SCRIPT_ID="$SCRIPT_ID_TEST"
+            DEPLOY_ID="$DEPLOY_ID_TEST"
+          else
+            SCRIPT_ID="$SCRIPT_ID_PROD"
+            DEPLOY_ID="$DEPLOY_ID_PROD"
+          fi
+
+          if [ -z "$CLASPRC_JSON" ] || [ -z "$SCRIPT_ID" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### GAS 배포 건너뜀 (Secrets 미등록)"
+              echo "- 대상: \`$TARGET\`"
+              echo "- \`CLASPRC_JSON\` 및 \`GAS_SCRIPT_ID_${TARGET^^}\` Secret 등록 후 다시 실행하면 자동 배포됩니다."
+              echo "- 설정 방법: README.md 참고"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          if [ -n "$DEPLOY_ID" ]; then
+            echo "has_deploy_id=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_deploy_id=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js
+        if: steps.check.outputs.ready == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run tests before deploy
+        if: steps.check.outputs.ready == 'true'
+        run: npm test
+
+      - name: Configure clasp credentials and push/deploy
+        if: steps.check.outputs.ready == 'true'
+        env:
+          TARGET: ${{ inputs.target || 'prod' }}
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+          SCRIPT_ID_PROD: ${{ secrets.GAS_SCRIPT_ID_PROD }}
+          DEPLOY_ID_PROD: ${{ secrets.GAS_DEPLOYMENT_ID_PROD }}
+          SCRIPT_ID_TEST: ${{ secrets.GAS_SCRIPT_ID_TEST }}
+          DEPLOY_ID_TEST: ${{ secrets.GAS_DEPLOYMENT_ID_TEST }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$TARGET" = "test" ]; then
+            SCRIPT_ID="$SCRIPT_ID_TEST"
+            DEPLOY_ID="$DEPLOY_ID_TEST"
+          else
+            SCRIPT_ID="$SCRIPT_ID_PROD"
+            DEPLOY_ID="$DEPLOY_ID_PROD"
+          fi
+
+          printf '%s' "$CLASPRC_JSON" > "$HOME/.clasprc.json"
+          chmod 600 "$HOME/.clasprc.json"
+          printf '{"scriptId":"%s","rootDir":"src"}\n' "$SCRIPT_ID" > .clasp.json
+
+          npx --yes @google/clasp push --force
+
+          if [ -n "$DEPLOY_ID" ]; then
+            npx --yes @google/clasp deploy --deploymentId "$DEPLOY_ID" --description "git:${SHORT_SHA:0:7} (${TARGET})"
+          else
+            echo "GAS_DEPLOYMENT_ID_${TARGET^^} 미설정: push만 완료했습니다." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          rm -f "$HOME/.clasprc.json" .clasp.json

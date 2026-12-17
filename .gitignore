@@ -1,0 +1,16 @@
+# clasp credentials & real script bindings (S8: never commit)
+.clasp.json
+.clasp.test.json
+.clasp.*.json
+.clasprc.json
+
+# local env & sensitive exports (S8: never commit real roster/PII)
+.env
+.env.*
+downloads/
+*.xlsx
+*.csv
+*.bak.md
+node_modules/
+coverage/
+.DS_Store

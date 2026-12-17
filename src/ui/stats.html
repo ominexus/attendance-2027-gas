@@ -1,0 +1,172 @@
+<script>
+  /**
+   * Fullscreen Statistics Overlay (4 blocks, zero-dependency SVG charts).
+   * Pure 2-state metrics: 출석 n / 미기록 n / 전도 n.
+   */
+  window.StatsOverlay = (function () {
+    function esc(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function shortMd(ymd) {
+      var p = String(ymd || '').split('-');
+      return p.length === 3 ? Number(p[1]) + '/' + Number(p[2]) : ymd;
+    }
+
+    function renderTrendSvg(dates, regularArr, jeondoArr, endIdx) {
+      var start = Math.max(0, endIdx - 11);
+      var sliceDates = dates.slice(start, endIdx + 1);
+      var reg = regularArr.slice(start, endIdx + 1);
+      var jeon = jeondoArr.slice(start, endIdx + 1);
+      var n = sliceDates.length;
+      if (!n) return '<div style="font-size:12px;color:#53645b;">데이터 없음</div>';
+
+      var w = 360;
+      var h = 156;
+      var padL = 28;
+      var padR = 12;
+      var padT = 14;
+      var padB = 26;
+      var plotW = w - padL - padR;
+      var plotH = h - padT - padB;
+      var maxVal = Math.max(5, Math.max.apply(null, reg.concat(jeon)));
+      var stepX = n > 1 ? plotW / (n - 1) : 0;
+
+      function xAt(i) { return padL + (n > 1 ? i * stepX : plotW / 2); }
+      function yAt(v) { return padT + plotH - (v / maxVal) * plotH; }
+
+      var gridLines = '';
+      for (var g = 0; g <= 3; g++) {
+        var val = Math.round((maxVal * g) / 3);
+        var gy = yAt(val).toFixed(1);
+        gridLines += '<line x1="' + padL + '" y1="' + gy + '" x2="' + (w - padR) + '" y2="' + gy + '" stroke="#dce2df" stroke-width="1"/>';
+        gridLines += '<text x="' + (padL - 4) + '" y="' + (Number(gy) + 4) + '" text-anchor="end" font-size="10" fill="#53645b">' + val + '</text>';
+      }
+
+      var regPts = [];
+      var jeonPts = [];
+      var dots = '';
+      var xLabels = '';
+      for (var i = 0; i < n; i++) {
+        var rx = xAt(i).toFixed(1);
+        var ry = yAt(reg[i]).toFixed(1);
+        var jy = yAt(jeon[i]).toFixed(1);
+        regPts.push(rx + ',' + ry);
+        jeonPts.push(rx + ',' + jy);
+        dots += '<circle cx="' + rx + '" cy="' + ry + '" r="3.2" fill="#1a6b47"/>';
+        dots += '<circle cx="' + rx + '" cy="' + jy + '" r="2.8" fill="#c87d10"/>';
+        if (i === 0 || i === n - 1 || i % 2 === 0) {
+          xLabels += '<text x="' + rx + '" y="' + (h - 6) + '" text-anchor="middle" font-size="10" fill="#53645b">' + esc(shortMd(sliceDates[i])) + '</text>';
+        }
+      }
+
+      return (
+        '<svg viewBox="0 0 ' + w + ' ' + h + '" width="100%" height="156" role="img" aria-label="최근 12주 출석 추이">' +
+        gridLines +
+        '<polyline fill="none" stroke="#1a6b47" stroke-width="2.2" points="' + regPts.join(' ') + '"/>' +
+        '<polyline fill="none" stroke="#c87d10" stroke-width="2" stroke-dasharray="4 3" points="' + jeonPts.join(' ') + '"/>' +
+        dots +
+        xLabels +
+        '</svg>' +
+        '<div style="display:flex;gap:12px;font-size:12px;color:#53645b;">' +
+        '<span><b style="color:#1a6b47;">●</b> 재적 출석</span>' +
+        '<span><b style="color:#c87d10;">●</b> 전도(새친구)</span>' +
+        '</div>'
+      );
+    }
+
+    function renderHtml(state, selectedDate, weeklyPreview) {
+      var dates = state.config.dates || [];
+      var idx = Math.max(0, dates.indexOf(selectedDate));
+      var curDate = dates[idx] || state.config.anchorDate || dates[0] || '';
+      var totals = state.totals || {};
+      var present = (totals.byWeek && totals.byWeek[idx]) || 0;
+      var totalStudents = totals.totalStudents || 0;
+      var unrecorded = Math.max(0, totalStudents - present);
+      var jeondo = (totals.jeondoByWeek && totals.jeondoByWeek[idx]) || 0;
+
+      var dateOpts = dates
+        .map(function (d) {
+          var sel = d === curDate ? ' selected' : '';
+          var suffix = d.slice(5) === '12-25' ? ' (성탄)' : '';
+          return '<option value="' + esc(d) + '"' + sel + '>' + esc(d + suffix) + '</option>';
+        })
+        .join('');
+
+      var classBars = (state.classes || [])
+        .map(function (cls) {
+          var cnt = (totals.byClass && totals.byClass[cls.id] && totals.byClass[cls.id][idx]) || 0;
+          var cap = Math.max(1, (cls.students || []).length || 20);
+          var pct = Math.min(100, Math.round((cnt / cap) * 100));
+          return (
+            '<div class="bar-item">' +
+            '<span>' + esc(cls.label) + '</span>' +
+            '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%"></div></div>' +
+            '<span style="text-align:right;font-family:var(--font-num);">' + cnt + '/' + (cls.students || []).length + '</span>' +
+            '</div>'
+          );
+        })
+        .join('');
+
+      var top10Html = (totals.top10 || [])
+        .map(function (st, i) {
+          return (
+            '<li><span>' + (i + 1) + '. ' + esc(st.name) + ' <small style="color:#53645b;">(' + esc(st.classId) + ')</small></span>' +
+            '<strong style="font-family:var(--font-num);color:#1a6b47;">' + st.count + '회</strong></li>'
+          );
+        })
+        .join('') || '<li style="color:#53645b;">아직 출석 기록이 없습니다.</li>';
+
+      var g1 = (totals.byGrade && totals.byGrade.g1 && totals.byGrade.g1[idx]) || 0;
+      var g2 = (totals.byGrade && totals.byGrade.g2 && totals.byGrade.g2[idx]) || 0;
+      var g3 = (totals.byGrade && totals.byGrade.g3 && totals.byGrade.g3[idx]) || 0;
+      var copyText = (weeklyPreview && weeklyPreview.copyText) ||
+        ('[' + curDate + ' 고등부 출석]\n1학년: ' + g1 + '명\n2학년: ' + g2 + '명\n3학년: ' + g3 + '명\n재적 출석 합계: ' + present + '명\n전도(새친구): ' + jeondo + '명\n총 출석: ' + (present + jeondo) + '명');
+
+      return (
+        '<div class="overlay-full" id="statsOverlay">' +
+          '<div class="overlay-header">' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+              '<strong style="font-size:15px;">통계 · 주별 이관</strong>' +
+              '<select id="statsDateSelect" class="btn" aria-label="기준 날짜 선택">' + dateOpts + '</select>' +
+            '</div>' +
+            '<button class="btn" data-action="close-stats">닫기 ✕</button>' +
+          '</div>' +
+          '<div class="overlay-body">' +
+            '<section class="stat-card">' +
+              '<h3>1. 이번 주 요약 (' + esc(shortMd(curDate)) + ')</h3>' +
+              '<div class="kpi-row">' +
+                '<div class="kpi-box"><div class="kpi-num">' + present + '</div><div class="kpi-lbl">출석</div></div>' +
+                '<div class="kpi-box"><div class="kpi-num" style="color:#53645b;">' + unrecorded + '</div><div class="kpi-lbl">미기록</div></div>' +
+                '<div class="kpi-box"><div class="kpi-num" style="color:#c87d10;">' + jeondo + '</div><div class="kpi-lbl">전도</div></div>' +
+              '</div>' +
+              '<div class="bar-list">' + classBars + '</div>' +
+            '</section>' +
+            '<section class="stat-card">' +
+              '<h3>2. 최근 12주 추이</h3>' +
+              renderTrendSvg(dates, totals.byWeek || [], totals.jeondoByWeek || [], idx) +
+            '</section>' +
+            '<section class="stat-card">' +
+              '<h3>3. 개인 출석 현황</h3>' +
+              '<div style="font-size:12px;color:#53645b;">기준일 포함 3주 연속 출석: <strong style="color:#1a6b47;font-family:var(--font-num);">' + (totals.streak3Count || 0) + '명</strong></div>' +
+              '<ul class="rank-list">' + top10Html + '</ul>' +
+            '</section>' +
+            '<section class="stat-card">' +
+              '<h3>4. 교회학교 주별 출석부 이관 (① 안내·복사)</h3>' +
+              '<div class="weekly-box" id="weeklyCopyBox">' + esc(copyText) + '</div>' +
+              '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+                '<button class="btn btn-primary" data-action="copy-weekly">이관 요약 복사</button>' +
+              '</div>' +
+            '</section>' +
+          '</div>' +
+        '</div>'
+      );
+    }
+
+    return { renderHtml: renderHtml };
+  })();
+</script>

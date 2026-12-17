@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <title>고등부 출석부 2027</title>
+  <?!= include('ui/style'); ?>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <noscript>자바스크립트를 활성화해 주세요.</noscript>
+    <div class="boot-loading">출석부를 불러오는 중…</div>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    window.__BOOTSTRAP__ = <?!= bootstrapJson ?>;
+  </script>
+  <?!= include('ui/stats'); ?>
+  <?!= include('ui/app'); ?>
+</body>
+</html>

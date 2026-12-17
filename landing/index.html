@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>고등부 출석부 2027</title>
+  <style>
+    :root {
+      --bg: #f7f9f8;
+      --card: #ffffff;
+      --text: #1d2b24;
+      --sub: #53645b;
+      --border: #dce2df;
+      --accent: #1a6b47;
+      --accent-soft: #e8f6ee;
+      --warn-bg: #fff8e1;
+      --warn-border: #e5c37a;
+      --warn-fg: #784805;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR", sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 24px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .badge {
+      align-self: flex-start;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+    }
+    h1 { margin: 0; font-size: 20px; line-height: 1.3; }
+    p { margin: 0; font-size: 14px; color: var(--sub); line-height: 1.6; }
+    .notice {
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn-fg);
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 13px;
+      line-height: 1.55;
+    }
+    .steps {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 13px;
+      color: var(--text);
+      line-height: 1.7;
+    }
+    .btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      min-height: 46px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #ffffff;
+      color: var(--text);
+      font-size: 15px;
+      font-weight: 700;
+      text-decoration: none;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn-sub {
+      background: var(--accent-soft);
+      border-color: #bfe0cd;
+      color: var(--accent);
+      font-size: 13px;
+      min-height: 40px;
+    }
+    .tip {
+      font-size: 12px;
+      color: var(--sub);
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      line-height: 1.55;
+    }
+    .hidden { display: none; }
+    #copyStatus { font-size: 12px; color: var(--accent); font-weight: 600; text-align: center; min-height: 18px; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">2027 고등부 출석부</span>
+    <h1 id="title">출석부 열기</h1>
+
+    <!-- Pending deployment URL state -->
+    <section id="pendingSection" class="hidden">
+      <div class="notice">
+        <strong>배포 URL 설정 대기 중</strong><br>
+        Apps Script 웹앱 최초 배포 후 <code>landing/index.html</code>의 <code>APPS_SCRIPT_URL</code>에 <code>/exec</code> 주소를 입력해 반영하면 바로 연결됩니다.
+      </div>
+    </section>
+
+    <!-- In-app browser (KakaoTalk / Naver / Instagram) state -->
+    <section id="inappSection" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+      <div class="notice">
+        <strong>카카오톡 안에서는 구글 로그인이 막혀 있습니다.</strong><br>
+        아래 순서대로 외부 브라우저(Chrome 또는 Safari)에서 열어 주세요.
+      </div>
+      <ol class="steps">
+        <li>아래 <strong>[앱 링크 복사]</strong> 버튼을 누릅니다.</li>
+        <li>우측 상단 <strong>⋮</strong> (또는 공유 버튼) → <strong>다른 브라우저로 열기</strong>를 누릅니다.</li>
+        <li>주소창에 복사한 링크를 붙여넣어 접속합니다.</li>
+      </ol>
+      <button type="button" class="btn btn-primary" id="copyBtn">앱 링크 복사</button>
+      <div id="copyStatus" aria-live="polite"></div>
+      <a class="btn btn-sub hidden" id="chromeIntentBtn" href="#">Android Chrome으로 바로 열기 (보조)</a>
+      <a class="btn" id="directFallbackBtn" href="#">이미 외부 브라우저라면 앱 열기</a>
+    </section>
+
+    <!-- Normal browser (Chrome / Safari) state -->
+    <section id="externalSection" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+      <p>초대된 구글 계정으로 로그인하면 2027 고등부 출석부가 열립니다.</p>
+      <a class="btn btn-primary" id="openAppBtn" href="#">출석부 앱 열기</a>
+      <button type="button" class="btn" id="copyBtnExt">앱 링크 복사</button>
+      <div id="copyStatusExt" style="font-size:12px;color:var(--accent);font-weight:600;text-align:center;min-height:18px;" aria-live="polite"></div>
+    </section>
+
+    <p class="tip">
+      <strong>홈 화면에 추가 팁</strong>: Chrome 또는 Safari에서 출석부를 한 번 연 뒤 <em>홈 화면에 추가</em>해 두면 다음부터 카카오톡을 거치지 않고 바로 열 수 있습니다.
+    </p>
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // Apps Script 웹앱 배포 완료 후 /exec URL을 아래에 입력하고 main에 push하세요.
+      // 예: 'https://script.google.com/macros/s/AKfycb.../exec'
+      var APPS_SCRIPT_URL = '';
+
+      function buildTargetUrl() {
+        if (!APPS_SCRIPT_URL) return '';
+        var params = new URLSearchParams(window.location.search);
+        var w = params.get('w');
+        if (w && /^\d{4}-\d{2}-\d{2}$/.test(w)) {
+          var sep = APPS_SCRIPT_URL.indexOf('?') >= 0 ? '&' : '?';
+          return APPS_SCRIPT_URL + sep + 'w=' + encodeURIComponent(w);
+        }
+        return APPS_SCRIPT_URL;
+      }
+
+      function isInAppBrowser(ua) {
+        return /KAKAOTALK|NAVER|Instagram|FBAN|FBAV|Line\//i.test(ua || '');
+      }
+
+      function isAndroid(ua) {
+        return /Android/i.test(ua || '');
+      }
+
+      function copyUrl(url, statusEl) {
+        if (!url) return;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(url).then(
+            function () { statusEl.textContent = '링크를 복사했습니다. 외부 브라우저 주소창에 붙여넣어 주세요.'; },
+            function () { fallbackCopy(url, statusEl); }
+          );
+        } else {
+          fallbackCopy(url, statusEl);
+        }
+      }
+
+      function fallbackCopy(url, statusEl) {
+        try {
+          var ta = document.createElement('textarea');
+          ta.value = url;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          statusEl.textContent = '링크를 복사했습니다. 외부 브라우저 주소창에 붙여넣어 주세요.';
+        } catch (e) {
+          statusEl.textContent = '자동 복사에 실패했습니다: ' + url;
+        }
+      }
+
+      var targetUrl = buildTargetUrl();
+      var pendingEl = document.getElementById('pendingSection');
+      var inappEl = document.getElementById('inappSection');
+      var extEl = document.getElementById('externalSection');
+
+      if (!targetUrl) {
+        pendingEl.classList.remove('hidden');
+        inappEl.style.display = 'none';
+        extEl.style.display = 'none';
+        return;
+      }
+
+      var ua = navigator.userAgent || '';
+      if (isInAppBrowser(ua)) {
+        inappEl.classList.remove('hidden');
+        extEl.style.display = 'none';
+        document.getElementById('directFallbackBtn').href = targetUrl;
+        document.getElementById('copyBtn').addEventListener('click', function () {
+          copyUrl(targetUrl, document.getElementById('copyStatus'));
+        });
+        if (isAndroid(ua)) {
+          var intentBtn = document.getElementById('chromeIntentBtn');
+          var stripped = targetUrl.replace(/^https?:\/\//i, '');
+          intentBtn.href = 'intent://' + stripped + '#Intent;scheme=https;package=com.android.chrome;end';
+          intentBtn.classList.remove('hidden');
+        }
+      } else {
+        extEl.classList.remove('hidden');
+        inappEl.style.display = 'none';
+        document.getElementById('openAppBtn').href = targetUrl;
+        document.getElementById('copyBtnExt').addEventListener('click', function () {
+          copyUrl(targetUrl, document.getElementById('copyStatusExt'));
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+**/**
+!src/**/*.gs
+!src/**/*.html
+!src/appsscript.json
+.github/**
+tests/**
+landing/**
+docs/**
+README.md
+package.json
+package-lock.json
