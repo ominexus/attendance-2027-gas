@@ -3,7 +3,7 @@
  * Uses CacheService.getUserCache() strictly per-user for role caching (R6).
  */
 
-function readAcl_(ss) {
+function readTeacherRoster_(ss) {
   var sheet = ss.getSheetByName('교사 명단');
   if (!sheet) return [];
   var lastRow = sheet.getLastRow();
@@ -39,19 +39,37 @@ function readAcl_(ss) {
   var nameCol = colMap['성명'] !== undefined ? colMap['성명'] : colMap['이름'];
   var titleCol = colMap['직분'];
   var classCol = colMap['담당반'];
-  if (emailCol === undefined) return [];
 
-  var acl = [];
+  var roster = [];
   for (var i = headerIdx + 1; i < values.length; i++) {
     var line = values[i];
-    var email = String(line[emailCol] || '').trim().toLowerCase();
-    if (!email) continue;
-    acl.push({
+    var email = emailCol !== undefined ? String(line[emailCol] || '').trim().toLowerCase() : '';
+    var name = nameCol !== undefined ? String(line[nameCol] || '').trim() : '';
+    if (!email && !name) continue;
+    var rawClass = classCol !== undefined ? String(line[classCol] || '').trim() : '';
+    roster.push({
       title: titleCol !== undefined ? String(line[titleCol] || '').trim() : '',
-      name: nameCol !== undefined ? String(line[nameCol] || '').trim() : '',
+      name: name,
       email: email,
       role: roleCol !== undefined ? String(line[roleCol] || '').trim().toLowerCase() : 'viewer',
-      assignedClasses: parseAssignedClasses(classCol !== undefined ? line[classCol] : '')
+      assignedClasses: rawClass ? parseAssignedClasses(rawClass) : []
+    });
+  }
+  return roster;
+}
+
+function readAcl_(ss) {
+  var roster = readTeacherRoster_(ss);
+  var acl = [];
+  for (var i = 0; i < roster.length; i++) {
+    var entry = roster[i];
+    if (!entry.email) continue;
+    acl.push({
+      title: entry.title,
+      name: entry.name,
+      email: entry.email,
+      role: entry.role,
+      assignedClasses: entry.assignedClasses.length ? entry.assignedClasses : ['ALL']
     });
   }
   return acl;

@@ -6,7 +6,7 @@
 function onOpen() {
   var ui = SpreadsheetApp.getUi();
   var menu = ui.createMenu('출석부')
-    .addItem('명단 동기화 (학생 명단 → 반별 탭)', 'menu_syncRoster')
+    .addItem('명단·교사 동기화 (명단 → 반별 탭)', 'menu_syncRoster')
     .addItem('헤더 지문·정합성 점검', 'menu_checkIntegrity')
     .addItem('주별 출석부 이관 안내', 'menu_weeklyInfo');
 
@@ -79,6 +79,10 @@ function syncRosterFromMaster_(ss, actorEmail) {
     byClass[cid].push(entry);
   }
 
+  // Build homeroom teacher map from 교사 명단 (works even before Phase 2 emails are added)
+  var teacherMap = buildClassTeacherMap(readTeacherRoster_(ss));
+  var teachersSynced = 0;
+
   var classEntries = discoverClassTabs_(ss);
   var summary = [];
 
@@ -144,19 +148,29 @@ function syncRosterFromMaster_(ss, actorEmail) {
 
     sheet.getRange(2, 3, MAX_SLOTS_PER_CLASS, 2).setValues(nameGender);
     sheet.getRange(2, spec.idCol, MAX_SLOTS_PER_CLASS, 1).setValues(idColVals);
-    summary.push(cid + ': +' + added);
+
+    var teacherNote = '';
+    if (teacherMap[cid]) {
+      var curTeacher = String(sheet.getRange(2, 2).getValue() || '').trim();
+      if (curTeacher !== teacherMap[cid]) {
+        sheet.getRange(2, 2).setValue(teacherMap[cid]);
+        teachersSynced++;
+      }
+      teacherNote = ' · 교사 ' + teacherMap[cid];
+    }
+    summary.push(cid + ': +' + added + teacherNote);
   }
 
   var cfg = readConfig_(ss);
   var nextRev = cfg.rev + 1;
   writeConfigKey_(ss, 'rev', nextRev);
-  appendHistory_(ss, [[nowKstIso_(), actorEmail || 'menu', 'SYNC_ROSTER', '전체', '', '', '', 'ID+' + idAssigned, summary.join(', ')]]);
+  appendHistory_(ss, [[nowKstIso_(), actorEmail || 'menu', 'SYNC_ROSTER', '전체', '', '', '', 'ID+' + idAssigned + '/T' + teachersSynced, summary.join(', ')]]);
   SpreadsheetApp.flush();
 
   return {
     ok: true,
     code: 'OK',
-    data: { idAssigned: idAssigned, summary: summary, rev: nextRev },
+    data: { idAssigned: idAssigned, teachersSynced: teachersSynced, summary: summary, rev: nextRev },
     warnings: []
   };
 }
@@ -170,7 +184,7 @@ function menu_syncRoster() {
   });
   var ui = SpreadsheetApp.getUi();
   if (res.ok) {
-    ui.alert('명단 동기화 완료\n신규 ID 부여: ' + res.data.idAssigned + '건\n' + res.data.summary.join('\n'));
+    ui.alert('명단·교사 동기화 완료\n신규 학생 ID 부여: ' + res.data.idAssigned + '건\n담당 교사 반영: ' + res.data.teachersSynced + '반\n' + res.data.summary.join('\n'));
   } else {
     ui.alert('명단 동기화 실패 (' + res.code + ')\n' + (res.warnings || []).join('\n'));
   }

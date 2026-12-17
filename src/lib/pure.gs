@@ -192,15 +192,59 @@ function resolveRole(email, acl, editors, viewers, owner, sheetAccess) {
 }
 
 /**
- * Parse assigned classes field (e.g. "전체", "1-1, 1-2", "2-1").
+ * Parse assigned classes field (e.g. "전체", "1-1, 1-2", "1학년 1반", "2-1").
  */
 function parseAssignedClasses(raw) {
   var s = String(raw || '').trim();
   if (!s || s === '전체' || s.toUpperCase() === 'ALL') return ['ALL'];
-  return s
+  var normalized = s.replace(/([1-3])\s*학년\s*(\d+)\s*반/g, '$1-$2');
+  return normalized
     .split(/[,/\s]+/)
     .map(function (x) { return x.trim(); })
     .filter(Boolean);
+}
+
+/**
+ * Map explicit class IDs (e.g. '1-1', '1-2') to comma-joined homeroom teacher names.
+ * Works even when a teacher's email is not yet filled in (Phase 1 -> Phase 2 workflow).
+ * Ignores 'ALL' / '전체' / blank 담당반 and rows with blank name.
+ */
+function buildClassTeacherMap(teacherRows) {
+  var grouped = {};
+  var list = Array.isArray(teacherRows) ? teacherRows : [];
+  for (var i = 0; i < list.length; i++) {
+    var row = list[i];
+    if (!row) continue;
+    var name = String(row.name || '').trim();
+    if (!name) continue;
+    var classes = Array.isArray(row.assignedClasses)
+      ? row.assignedClasses
+      : parseAssignedClasses(row.assignedClasses);
+    for (var j = 0; j < classes.length; j++) {
+      var cid = String(classes[j] || '').trim();
+      if (!/^[1-3]-\d+$/.test(cid)) continue;
+      if (!grouped[cid]) grouped[cid] = [];
+      if (grouped[cid].indexOf(name) < 0) grouped[cid].push(name);
+    }
+  }
+  var result = {};
+  var keys = Object.keys(grouped);
+  for (var k = 0; k < keys.length; k++) {
+    result[keys[k]] = grouped[keys[k]].join(', ');
+  }
+  return result;
+}
+
+/**
+ * Find the 1-based row number of '합계' in column B of 출결 통계 (or -1 if absent).
+ */
+function findStatsSumRowNumber(colBValues) {
+  if (!Array.isArray(colBValues)) return -1;
+  for (var r = 0; r < colBValues.length; r++) {
+    var val = Array.isArray(colBValues[r]) ? colBValues[r][0] : colBValues[r];
+    if (String(val || '').trim() === '합계') return r + 1;
+  }
+  return -1;
 }
 
 /**

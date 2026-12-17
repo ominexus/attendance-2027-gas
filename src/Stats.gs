@@ -8,7 +8,11 @@ function crossCheckStatsSheet_(ss, totals, dates) {
   if (!sheet || !dates || !dates.length) return warnings;
   try {
     var colCount = dates.length;
-    var sumRow = sheet.getRange(11, 3, 1, colCount).getValues()[0]; // Row 11 = 합계, C..BC
+    var scanRows = Math.min(Math.max(sheet.getLastRow(), 20), 40);
+    var colB = sheet.getRange(1, 2, scanRows, 1).getValues();
+    var sumRowNum = findStatsSumRowNumber(colB);
+    if (sumRowNum < 1) return warnings;
+    var sumRow = sheet.getRange(sumRowNum, 3, 1, colCount).getValues()[0];
     for (var i = 0; i < colCount; i++) {
       var sheetVal = Number(sumRow[i]) || 0;
       var appVal = Number(totals.byWeek[i]) || 0;

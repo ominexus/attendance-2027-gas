@@ -267,3 +267,33 @@ test('app.html renders cleanly for FORBIDDEN (even if dates omitted) and ERROR b
   assert.equal(errorHtml.includes('출석부를 불러오지 못했습니다'), true);
   assert.equal(errorHtml.includes('SAMPLE_ERR'), true);
 });
+
+test('parseAssignedClasses and buildClassTeacherMap support email-less teachers and Korean labels', () => {
+  assert.deepEqual(Array.from(pure.parseAssignedClasses('1학년 1반')), ['1-1']);
+  assert.deepEqual(Array.from(pure.parseAssignedClasses('1-1, 1학년 2반')), ['1-1', '1-2']);
+  assert.deepEqual(Array.from(pure.parseAssignedClasses('전체')), ['ALL']);
+
+  const map = pure.buildClassTeacherMap([
+    { name: '관리자가명', email: 'admin@example.com', assignedClasses: ['ALL'] },
+    { name: '', email: '', assignedClasses: ['1-1'] },
+    { name: '김가명', email: '', assignedClasses: ['1-1'] },
+    { name: '이가명', email: '', assignedClasses: '1학년 2반' },
+    { name: '박가명', email: '', assignedClasses: ['1-2', '2-1'] }
+  ]);
+  assert.equal(map['1-1'], '김가명');
+  assert.equal(map['1-2'], '이가명, 박가명');
+  assert.equal(map['2-1'], '박가명');
+  assert.equal(map['3-1'], undefined);
+});
+
+test('findStatsSumRowNumber dynamically locates 합계 row regardless of class count', () => {
+  const colB = [
+    [''], ['2027 고등부 출결 통계'], [''], ['학년/반'],
+    ['1학년 1반'], ['1학년 2반'], ['2학년 1반'], ['2학년 2반'],
+    ['2학년 3반'], ['3학년 1반'], ['3학년 2반'], ['합계'],
+    [''], ['학년별 소계']
+  ];
+  assert.equal(pure.findStatsSumRowNumber(colB), 12);
+  assert.equal(pure.findStatsSumRowNumber([['기타'], ['없음']]), -1);
+});
+

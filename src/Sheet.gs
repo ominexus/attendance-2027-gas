@@ -246,6 +246,7 @@ function loadGridAndTotals_(ss, config, bypassCache) {
 
   var classEntries = discoverClassTabs_(ss);
   var rosterMap = readRosterSummary_(ss);
+  var teacherMap = buildClassTeacherMap(readTeacherRoster_(ss));
   var classes = [];
   var cells = {};
   var specs = [];
@@ -263,7 +264,7 @@ function loadGridAndTotals_(ss, config, bypassCache) {
     var readCols = Math.max(spec.lastCol, 59);
     var grid = sheet.getRange(1, 1, MAX_SLOTS_PER_CLASS + 4, readCols).getValues();
     var label = String(grid[1][0] || (cid.replace('-', '학년 ') + '반')).trim();
-    var teacher = String(grid[1][1] || '').trim();
+    var teacher = teacherMap[cid] || String(grid[1][1] || '').trim();
 
     var students = [];
     var bitsArr = [];
