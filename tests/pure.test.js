@@ -205,3 +205,65 @@ test('all GAS .gs files and inline HTML scripts parse without syntax errors', ()
     }
   }
 });
+
+test('app.html renders cleanly for FORBIDDEN (even if dates omitted) and ERROR boot payloads', () => {
+  const statsScript = fs.readFileSync(path.join(ROOT, 'src/ui/stats.html'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+  const appScript = fs.readFileSync(path.join(ROOT, 'src/ui/app.html'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+
+  function runBoot(bootstrapPayload) {
+    const appEl = { innerHTML: '', addEventListener() {}, querySelector() { return null; } };
+    const doc = {
+      readyState: 'complete',
+      hidden: false,
+      getElementById(id) { return id === 'app' ? appEl : null; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      addEventListener() {}
+    };
+    const win = {
+      __BOOTSTRAP__: bootstrapPayload,
+      sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+      localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+      addEventListener() {},
+      setTimeout: () => {},
+      setInterval: () => {},
+      clearTimeout: () => {}
+    };
+    const runCtx = {
+      window: win,
+      document: doc,
+      navigator: { onLine: true },
+      console,
+      setTimeout: win.setTimeout,
+      setInterval: win.setInterval,
+      clearTimeout: win.clearTimeout,
+      Date, Object, Array, Number, String, Boolean, Math, JSON, Error
+    };
+    vm.createContext(runCtx);
+    vm.runInContext(statsScript, runCtx);
+    vm.runInContext(appScript, runCtx);
+    return appEl.innerHTML;
+  }
+
+  const forbiddenHtml = runBoot({
+    ok: true,
+    code: 'FORBIDDEN',
+    data: {
+      user: { email: 'user@example.com', role: 'none', diag: 'TEST_DIAG' },
+      auth: { needsAuth: false, authUrl: '' },
+      config: { year: 2027, phase: 1 }
+    },
+    warnings: []
+  });
+  assert.equal(forbiddenHtml.includes('출석부 접근 권한이 없습니다'), true);
+  assert.equal(forbiddenHtml.includes('TEST_DIAG'), true);
+
+  const errorHtml = runBoot({
+    ok: false,
+    code: 'ERROR',
+    data: { errorDetail: 'SAMPLE_ERR' },
+    warnings: ['서버 처리 중 오류가 발생했습니다. (SAMPLE_ERR)']
+  });
+  assert.equal(errorHtml.includes('출석부를 불러오지 못했습니다'), true);
+  assert.equal(errorHtml.includes('SAMPLE_ERR'), true);
+});

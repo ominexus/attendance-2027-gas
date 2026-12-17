@@ -44,7 +44,7 @@ function buildBootstrap_(params) {
       data: {
         user: userCtx,
         auth: authInfo,
-        config: { year: config.year, phase: config.phase, testMode: isTest },
+        config: { year: config.year, dates: [], anchorDate: '', phase: config.phase, testMode: isTest },
         requestedWeek: params && params.w ? formatYmd(params.w) : ''
       },
       warnings: ['출석부 접근 권한이 없습니다. 서기에게 시트 공유 및 ACL 등록을 요청해 주세요.']

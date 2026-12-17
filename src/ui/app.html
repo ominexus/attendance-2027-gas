@@ -1048,16 +1048,19 @@
     }
 
     function init() {
+      if (!Array.isArray(state.config.dates)) state.config.dates = [];
       loadOfflineQueue();
       state.activeDate = state.requestedWeek && state.config.dates.indexOf(state.requestedWeek) >= 0
         ? state.requestedWeek
         : (state.config.anchorDate || (state.config.dates[0] || ''));
       state.lastSavedAt = nowHm();
-      persistCache();
+      if (state.user.role !== 'none' && boot.ok) {
+        persistCache();
+      }
       render();
       bindEvents();
 
-      if (state.user.role !== 'none' && state.activeDate) {
+      if (boot.ok && state.user.role !== 'none' && state.activeDate) {
         setTimeout(function () {
           scrollToWeek(state.activeDate, { center: true, instant: true });
         }, 40);
@@ -1065,7 +1068,7 @@
 
       // Check URL ?w= via google.script.url if available
       try {
-        if (typeof google !== 'undefined' && google.script && google.script.url) {
+        if (boot.ok && state.user.role !== 'none' && typeof google !== 'undefined' && google.script && google.script.url) {
           google.script.url.getLocation(function (loc) {
             var w = loc && loc.parameter && loc.parameter.w;
             if (w && state.config.dates.indexOf(w) >= 0) {
@@ -1075,13 +1078,33 @@
         }
       } catch (e) {}
 
-      pollTimer = setInterval(pollSnapshot, POLL_MS);
+      if (boot.ok && state.user.role !== 'none') {
+        pollTimer = setInterval(pollSnapshot, POLL_MS);
+      }
+    }
+
+    function safeInit() {
+      try {
+        init();
+      } catch (err) {
+        var root = document.getElementById('app');
+        if (root) {
+          root.innerHTML =
+            '<div class="denied-wrap">' +
+              '<h2 style="margin:0;font-size:16px;">화면 초기화 중 오류가 발생했습니다</h2>' +
+              '<p style="margin:0;font-size:12px;color:var(--text-sub);font-family:var(--font-num);word-break:break-all;">' +
+                esc(err && err.message ? err.message : String(err)) +
+              '</p>' +
+              '<button class="btn btn-primary" onclick="location.reload()">다시 시도</button>' +
+            '</div>';
+        }
+      }
     }
 
     if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', init);
+      document.addEventListener('DOMContentLoaded', safeInit);
     } else {
-      init();
+      safeInit();
     }
   })();
 </script>
