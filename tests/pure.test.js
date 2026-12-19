@@ -424,4 +424,20 @@ test('app.html 다시 보내기 retries pending queue even after offline failure
   assert.equal(storageData.att2027_offline_queue_v1, undefined);
 });
 
+test('shouldBumpRevOnSheetEdit triggers on class/master tabs and avoids loops on rev/derived/log tabs', () => {
+  assert.equal(pure.shouldBumpRevOnSheetEdit('1-1', 2, 3), true);
+  assert.equal(pure.shouldBumpRevOnSheetEdit('1-2', 10, 3), true);
+  assert.equal(pure.shouldBumpRevOnSheetEdit('3-2', 5, 3), true);
+  assert.equal(pure.shouldBumpRevOnSheetEdit('교사 명단', 4, 3), true);
+  assert.equal(pure.shouldBumpRevOnSheetEdit('학생 명단', 55, 3), true);
+  assert.equal(pure.shouldBumpRevOnSheetEdit('결석 사유', 2, 3), true);
+  assert.equal(pure.shouldBumpRevOnSheetEdit('새친구 출석', 2, 3), true);
+  assert.equal(pure.shouldBumpRevOnSheetEdit('설정', 6, 3), true);
+  // Avoid self-loop on 설정!rev row and skip derived/audit tabs
+  assert.equal(pure.shouldBumpRevOnSheetEdit('설정', 3, 3), false);
+  assert.equal(pure.shouldBumpRevOnSheetEdit('출결 통계', 5, 3), false);
+  assert.equal(pure.shouldBumpRevOnSheetEdit('이력', 2, 3), false);
+});
+
+
 

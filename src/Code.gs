@@ -130,6 +130,7 @@ function api_snapshot(payload) {
       data: {
         rev: config.rev,
         unchanged: false,
+        classes: grid.classes,
         cells: grid.cells,
         totals: grid.totals,
         notes: grid.notes,

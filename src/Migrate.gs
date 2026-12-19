@@ -19,6 +19,54 @@ function onOpen() {
   menu.addToUi();
 }
 
+/**
+ * Simple onEdit trigger: when a user manually checks attendance or edits roster/teachers
+ * directly inside Google Sheets, bump 설정!rev and evict the old ScriptCache entry so
+ * WebApp reloads immediately and open tabs auto-sync within 30s polling.
+ */
+function onEdit(e) {
+  try {
+    if (!e || !e.range) return;
+    var sheet = e.range.getSheet();
+    var sheetName = sheet ? sheet.getName() : '';
+    var editedRow = e.range.getRow();
+    var ss = e.source || SpreadsheetApp.getActiveSpreadsheet();
+    if (!ss) return;
+
+    var cfgSheet = ss.getSheetByName(TAB_CONFIG);
+    if (!cfgSheet || cfgSheet.getLastRow() < 2) return;
+    var cfgRows = cfgSheet.getRange(2, 1, Math.min(cfgSheet.getLastRow() - 1, 20), 2).getValues();
+    var revRow = -1;
+    var curRev = 0;
+    var year = 2027;
+    for (var i = 0; i < cfgRows.length; i++) {
+      var k = String(cfgRows[i][0] || '').trim();
+      if (k === 'rev') {
+        revRow = i + 2;
+        curRev = Number(cfgRows[i][1]) || 0;
+      } else if (k === '연도') {
+        year = Number(cfgRows[i][1]) || 2027;
+      }
+    }
+
+    if (!shouldBumpRevOnSheetEdit(sheetName, editedRow, revRow)) return;
+
+    var nextRev = curRev + 1;
+    if (revRow > 0) {
+      cfgSheet.getRange(revRow, 2).setValue(nextRev);
+    } else {
+      cfgSheet.appendRow(['rev', nextRev, '']);
+    }
+    try {
+      CacheService.getScriptCache().remove('grid:' + year + ':v' + curRev);
+    } catch (cacheErr) {
+      // non-fatal
+    }
+  } catch (err) {
+    // Simple trigger must never interrupt manual sheet editing
+  }
+}
+
 function syncRosterFromMaster_(ss, actorEmail) {
   var rosterSheet = ss.getSheetByName(TAB_ROSTER);
   if (!rosterSheet) return { ok: false, code: 'SCHEMA', warnings: ['학생 명단 탭이 없습니다.'] };

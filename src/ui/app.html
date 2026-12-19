@@ -884,6 +884,7 @@
       callGas('api_snapshot', { rev: state.rev }, function (res) {
         if (!res || !res.ok || !res.data || res.data.unchanged) return;
         state.rev = res.data.rev;
+        if (Array.isArray(res.data.classes)) state.classes = res.data.classes;
         state.cells = res.data.cells;
         state.totals = res.data.totals;
         state.notes = res.data.notes;

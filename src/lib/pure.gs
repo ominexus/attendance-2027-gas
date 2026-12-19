@@ -248,6 +248,30 @@ function findStatsSumRowNumber(colBValues) {
 }
 
 /**
+ * Determine whether a manual Google Sheets edit should bump 설정!rev and evict ScriptCache.
+ * Returns true for class tabs ([1-3]-\d+), roster/teacher/guest/note tabs, and non-rev rows of 설정.
+ */
+function shouldBumpRevOnSheetEdit(sheetName, editedRow, revRow) {
+  var name = String(sheetName || '').trim();
+  if (!name) return false;
+  if (/^[1-3]-\d+$/.test(name)) return true;
+  if (
+    name === '교사 명단' ||
+    name === '학생 명단' ||
+    name === '새친구' ||
+    name === '새친구 출석' ||
+    name === '결석 사유'
+  ) {
+    return true;
+  }
+  if (name === '설정') {
+    if (typeof revRow === 'number' && revRow > 0 && editedRow === revRow) return false;
+    return true;
+  }
+  return false;
+}
+
+/**
  * Check if a user role + assignedClasses may write to classId.
  */
 function canWriteClass(role, assignedClasses, classId) {
