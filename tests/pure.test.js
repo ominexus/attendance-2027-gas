@@ -297,3 +297,131 @@ test('findStatsSumRowNumber dynamically locates 합계 row regardless of class c
   assert.equal(pure.findStatsSumRowNumber([['기타'], ['없음']]), -1);
 });
 
+test('app.html 다시 보내기 retries pending queue even after offline failure and 대기 비우기 clears it', () => {
+  const statsScript = fs.readFileSync(path.join(ROOT, 'src/ui/stats.html'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+  const appScript = fs.readFileSync(path.join(ROOT, 'src/ui/app.html'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+
+  const storageData = {
+    att2027_offline_queue_v1: JSON.stringify({
+      '2-1|S0001|2027-01-03': { classId: '2-1', student: 'S0001', date: '2027-01-03', value: 1, expected: null }
+    })
+  };
+  let clickHandler = null;
+  let gasCalls = 0;
+  let shouldFail = true;
+
+  const appEl = {
+    innerHTML: '',
+    addEventListener(type, fn) { if (type === 'click') clickHandler = fn; },
+    querySelector() { return null; }
+  };
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    getElementById(id) { return id === 'app' ? appEl : null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {}
+  };
+  const timeouts = [];
+  const win = {
+    __BOOTSTRAP__: {
+      ok: true,
+      code: 'OK',
+      data: {
+        user: { email: 'admin@example.com', name: '관리자', title: '서기', role: 'admin', assignedClasses: ['ALL'] },
+        auth: { needsAuth: false, authUrl: '' },
+        config: { year: 2027, dates: ['2027-01-03'], today: '2027-01-03', anchorDate: '2027-01-03', lockWeeks: 2, phase: 1, mode: '정상' },
+        classes: [{ id: '2-1', label: '2학년 1반', teacher: '', students: [{ id: 'S0001', row: 2, name: '김가명', gender: '남', active: true }] }],
+        cells: { '2-1': ['-'] },
+        totals: { byClass: { '2-1': [0] }, byGrade: { g1: [0], g2: [0], g3: [0] }, byWeek: [0], jeondoByWeek: [0], totalStudents: 1, top10: [], streak3Count: 0 },
+        notes: {},
+        guests: [],
+        guestAttendance: {},
+        rev: 1,
+        schema: 'fp1'
+      },
+      warnings: []
+    },
+    sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    localStorage: {
+      getItem(k) { return Object.prototype.hasOwnProperty.call(storageData, k) ? storageData[k] : null; },
+      setItem(k, v) { storageData[k] = v; },
+      removeItem(k) { delete storageData[k]; }
+    },
+    addEventListener() {},
+    setTimeout(fn) { timeouts.push(fn); return timeouts.length; },
+    setInterval() { return 1; },
+    clearTimeout() {}
+  };
+  const googleMock = {
+    script: {
+      run: {
+        withSuccessHandler(okCb) {
+          return {
+            withFailureHandler(errCb) {
+              return {
+                api_setCells(payload) {
+                  gasCalls++;
+                  if (shouldFail) {
+                    errCb(new Error('Network offline timeout'));
+                  } else {
+                    okCb({
+                      ok: true,
+                      code: 'OK',
+                      data: {
+                        applied: payload.changes.map((c) => ({ student: c.student, date: c.date, value: c.value })),
+                        conflicts: [],
+                        rev: 2,
+                        schema: 'fp1'
+                      },
+                      warnings: []
+                    });
+                  }
+                }
+              };
+            }
+          };
+        }
+      }
+    }
+  };
+
+  const runCtx = {
+    window: win,
+    document: doc,
+    navigator: { onLine: true },
+    google: googleMock,
+    console,
+    setTimeout: win.setTimeout,
+    setInterval: win.setInterval,
+    clearTimeout: win.clearTimeout,
+    Date, Object, Array, Number, String, Boolean, Math, JSON, Error
+  };
+  vm.createContext(runCtx);
+  vm.runInContext(statsScript, runCtx);
+  vm.runInContext(appScript, runCtx);
+
+  // Trigger startup auto-flush -> fails and enters offline state with error message
+  timeouts.forEach((fn) => fn());
+  assert.equal(gasCalls, 1);
+  assert.equal(appEl.innerHTML.includes('오프라인 · 대기 1'), true);
+  assert.equal(appEl.innerHTML.includes('data-action="flush-queue"'), true);
+  assert.equal(appEl.innerHTML.includes('data-action="discard-queue"'), true);
+
+  // Now simulate clicking "다시 보내기" while still in offline state -> MUST retry and succeed!
+  shouldFail = false;
+  clickHandler({
+    target: {
+      getAttribute() { return null; },
+      closest(sel) {
+        return sel === '[data-action]' ? { getAttribute: () => 'flush-queue' } : null;
+      }
+    }
+  });
+  assert.equal(gasCalls, 2);
+  assert.equal(appEl.innerHTML.includes('오프라인'), false);
+  assert.equal(storageData.att2027_offline_queue_v1, undefined);
+});
+
+
