@@ -81,7 +81,8 @@ function buildBootstrap_(params) {
       guests: grid.guests,
       guestAttendance: grid.guestAttendance,
       rev: config.rev,
-      schema: grid.schema
+      schema: grid.schema,
+      classSchemas: grid.classSchemas || {}
     },
     warnings: grid.warnings
   };
@@ -138,7 +139,8 @@ function api_snapshot(payload) {
         guestAttendance: grid.guestAttendance,
         pastEditOpenUntil: config.pastEditOpenUntil,
         mode: config.mode,
-        schema: grid.schema
+        schema: grid.schema,
+        classSchemas: grid.classSchemas || {}
       },
       warnings: grid.warnings
     };

@@ -25,13 +25,21 @@ function todayKstYmd_() {
 
 function withLock_(fn) {
   var lock = LockService.getScriptLock();
-  if (!lock.tryLock(5000)) {
+  if (!lock.tryLock(10000)) {
     return { ok: false, code: 'LOCKED', data: null, warnings: ['다른 사용자가 저장 중입니다. 잠시 후 다시 시도해 주세요.'] };
   }
   try {
     return fn();
   } finally {
     lock.releaseLock();
+  }
+}
+
+function evictGridCache_(year, rev) {
+  try {
+    CacheService.getScriptCache().remove('grid:' + year + ':v' + rev);
+  } catch (e) {
+    // non-fatal
   }
 }
 
@@ -107,9 +115,7 @@ function discoverClassTabs_(ss) {
   return found;
 }
 
-function inspectClassHeader_(sheet) {
-  var lastCol = Math.max(sheet.getLastColumn(), 59);
-  var header = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+function parseClassHeaderRow_(classId, header) {
   var sumCol = -1;
   var idCol = -1;
   var dates = [];
@@ -132,12 +138,18 @@ function inspectClassHeader_(sheet) {
     }
   }
   return {
-    id: sheet.getName(),
+    id: classId,
     dates: dates,
     sumCol: sumCol,
     idCol: idCol,
     lastCol: Math.max(idCol, sumCol, 4 + dates.length)
   };
+}
+
+function inspectClassHeader_(sheet) {
+  var lastCol = Math.max(sheet.getLastColumn(), 59);
+  var header = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  return parseClassHeaderRow_(sheet.getName(), header);
 }
 
 function readNotes_(ss) {
@@ -250,6 +262,7 @@ function loadGridAndTotals_(ss, config, bypassCache) {
   var classes = [];
   var cells = {};
   var specs = [];
+  var classSchemas = {};
   var dates = [];
   var warnings = [];
   var rosterMismatch = false;
@@ -259,6 +272,7 @@ function loadGridAndTotals_(ss, config, bypassCache) {
     var cid = classEntries[i].id;
     var spec = inspectClassHeader_(sheet);
     specs.push(spec);
+    classSchemas[cid] = computeHeaderFingerprint([spec]);
     if (i === 0) dates = spec.dates;
 
     var readCols = Math.max(spec.lastCol, 59);
@@ -329,6 +343,7 @@ function loadGridAndTotals_(ss, config, bypassCache) {
     guests: guestsData.guests,
     guestAttendance: guestsData.attendanceByDate,
     schema: schema,
+    classSchemas: classSchemas,
     warnings: warnings
   };
 
@@ -362,7 +377,7 @@ function setCellsImpl_(ss, userCtx, payload) {
     return { ok: false, code: 'FORBIDDEN', data: null, warnings: ['이 반을 수정할 권한이 없습니다.'] };
   }
 
-  return withLock_(function () {
+  var writeRes = withLock_(function () {
     var config = readConfig_(ss);
     if (config.mode === '시트전용') {
       return { ok: false, code: 'FORBIDDEN', data: null, warnings: ['현재 시트 전용(읽기 전용) 모드입니다.'] };
@@ -373,43 +388,41 @@ function setCellsImpl_(ss, userCtx, payload) {
       return { ok: false, code: 'INVALID', data: null, warnings: ['반 시트를 찾을 수 없습니다: ' + classId] };
     }
 
-    // Schema check across all class tabs
-    var classEntries = discoverClassTabs_(ss);
-    var specs = classEntries.map(function (entry) { return inspectClassHeader_(entry.sheet); });
-    var currentSchema = computeHeaderFingerprint(specs);
-    if (payload.schema && payload.schema !== currentSchema) {
-      return { ok: false, code: 'SCHEMA', data: { schema: currentSchema }, warnings: ['시트 구조가 변경되었습니다. 새로고침 후 다시 시도하세요.'] };
-    }
-
-    var spec = inspectClassHeader_(sheet);
+    // Single read of header + 20 student slots across target class tab ONLY (shortens lock hold time)
+    var readCols = Math.max(sheet.getLastColumn(), 59);
+    var rawGrid = sheet.getRange(1, 1, MAX_SLOTS_PER_CLASS + 1, readCols).getValues();
+    var spec = parseClassHeaderRow_(classId, rawGrid[0]);
     if (spec.idCol < 1 || !spec.dates.length) {
       return { ok: false, code: 'SCHEMA', data: null, warnings: ['반 시트 헤더(날짜/ID)가 손상되었습니다.'] };
     }
 
-    // Map immutable student ID -> sheet row (2..21)
-    var idValues = sheet.getRange(2, spec.idCol, MAX_SLOTS_PER_CLASS, 1).getValues();
-    var idToRow = {};
-    for (var r = 0; r < idValues.length; r++) {
-      var sid = String(idValues[r][0] || '').trim();
-      if (sid) idToRow[sid] = r + 2;
+    // Per-class schema check (fast, avoids reading all 7 tabs inside the lock)
+    var targetClassSchema = computeHeaderFingerprint([spec]);
+    if (payload.classSchema && payload.classSchema !== targetClassSchema) {
+      return { ok: false, code: 'SCHEMA', data: { classSchema: targetClassSchema }, warnings: ['시트 구조가 변경되었습니다. 새로고침 후 다시 시도하세요.'] };
     }
 
-    var gridRange = sheet.getRange(2, 5, MAX_SLOTS_PER_CLASS, spec.dates.length);
-    var gridValues = gridRange.getValues();
+    // Map immutable student ID -> sheet row (2..21)
+    var idToRow = {};
+    for (var r = 1; r <= MAX_SLOTS_PER_CLASS; r++) {
+      var sid = String(rawGrid[r][spec.idCol - 1] || '').trim();
+      if (sid) idToRow[sid] = r + 1;
+    }
+
     var todayStr = todayKstYmd_();
     var nowIso = nowKstIso_();
 
     var applied = [];
     var conflicts = [];
     var historyRows = [];
-    var dirty = false;
+    var pendingWrites = [];
 
     for (var i = 0; i < changes.length; i++) {
       var ch = changes[i];
       var studentId = String(ch.student || '').trim();
       var dateStr = formatYmd(ch.date);
       var desired = normalizeCellValue(ch.value); // 1 or null
-      var expected = ch.expected !== undefined ? normalizeCellValue(ch.expected) : undefined;
+      var expected = ch.expected !== undefined ? ch.expected : undefined;
 
       var targetRow = idToRow[studentId];
       var colIdx = dateToColumn(spec.dates, dateStr, 5);
@@ -418,6 +431,7 @@ function setCellsImpl_(ss, userCtx, payload) {
         continue;
       }
 
+      var rawActual = rawGrid[targetRow - 1][colIdx - 1];
       var isLocked = isLockedWeek(todayStr, dateStr, config.lockWeeks, spec.dates, config.pastEditOpenUntil, nowIso);
       var isPastEdit = false;
       if (isLocked) {
@@ -425,27 +439,28 @@ function setCellsImpl_(ss, userCtx, payload) {
           student: studentId,
           date: dateStr,
           reason: 'LOCKED_WEEK',
-          actual: normalizeCellValue(gridValues[targetRow - 2][colIdx - 5])
+          actual: normalizeCellValue(rawActual)
         });
         continue;
       } else {
-        // Check if editing past window because admin unlocked it
         var normallyLocked = isLockedWeek(todayStr, dateStr, config.lockWeeks, spec.dates, '', nowIso);
         if (normallyLocked) isPastEdit = true;
       }
 
-      var rOff = targetRow - 2;
-      var cOff = colIdx - 5;
-      var actual = normalizeCellValue(gridValues[rOff][cOff]);
-
-      if (expected !== undefined && actual !== expected) {
-        conflicts.push({ student: studentId, date: dateStr, reason: 'CONFLICT', actual: actual });
+      var decision = resolveCellChange(rawActual, expected, desired);
+      if (decision.action === 'conflict') {
+        conflicts.push({ student: studentId, date: dateStr, reason: 'CONFLICT', actual: decision.actual });
+        continue;
+      }
+      if (decision.action === 'noop') {
+        applied.push({ student: studentId, date: dateStr, value: decision.value, noop: true });
         continue;
       }
 
-      // Pure 2-state write: TRUE or ''
-      gridValues[rOff][cOff] = desired === 1 ? true : '';
-      dirty = true;
+      // Partial cell write matching Google Sheets BOOLEAN checkboxes (true / false)
+      var cellVal = desired === 1 ? true : false;
+      pendingWrites.push({ row: targetRow, col: colIdx, val: cellVal });
+      rawGrid[targetRow - 1][colIdx - 1] = cellVal;
       applied.push({ student: studentId, date: dateStr, value: desired });
       historyRows.push([
         nowIso,
@@ -454,41 +469,56 @@ function setCellsImpl_(ss, userCtx, payload) {
         classId,
         studentId,
         dateStr,
-        actual === 1 ? 'TRUE' : '',
+        decision.actual === 1 ? 'TRUE' : '',
         desired === 1 ? 'TRUE' : '',
         ''
       ]);
     }
 
     var newRev = config.rev;
-    if (dirty) {
-      gridRange.setValues(gridValues);
+    if (pendingWrites.length > 0) {
+      for (var wi = 0; wi < pendingWrites.length; wi++) {
+        sheet.getRange(pendingWrites[wi].row, pendingWrites[wi].col).setValue(pendingWrites[wi].val);
+      }
       newRev = config.rev + 1;
       writeConfigKey_(ss, 'rev', newRev);
       appendHistory_(ss, historyRows);
       SpreadsheetApp.flush();
+      evictGridCache_(config.year, config.rev);
     }
-
-    var nextConfig = readConfig_(ss);
-    var fresh = loadGridAndTotals_(ss, nextConfig, true);
-
-    var code = conflicts.length && !applied.length
-      ? (conflicts[0].reason || 'CONFLICT')
-      : conflicts.length ? 'PARTIAL_CONFLICT' : 'OK';
 
     return {
       ok: true,
-      code: code,
-      data: {
-        applied: applied,
-        conflicts: conflicts,
-        totals: fresh.totals,
-        rev: newRev,
-        schema: fresh.schema
-      },
-      warnings: fresh.warnings
+      applied: applied,
+      conflicts: conflicts,
+      dirty: pendingWrites.length > 0,
+      newRev: newRev
     };
   });
+
+  if (!writeRes.ok) return writeRes;
+
+  // Read full grid & totals OUTSIDE the lock so concurrent teachers do not queue behind full-sheet reads
+  var postConfig = readConfig_(ss);
+  var fresh = loadGridAndTotals_(ss, postConfig, false);
+  var code = writeRes.conflicts.length && !writeRes.applied.length
+    ? (writeRes.conflicts[0].reason || 'CONFLICT')
+    : writeRes.conflicts.length ? 'PARTIAL_CONFLICT' : 'OK';
+
+  return {
+    ok: true,
+    code: code,
+    data: {
+      applied: writeRes.applied,
+      conflicts: writeRes.conflicts,
+      cells: fresh.cells,
+      totals: fresh.totals,
+      rev: postConfig.rev,
+      schema: fresh.schema,
+      classSchemas: fresh.classSchemas
+    },
+    warnings: fresh.warnings
+  };
 }
 
 function setNoteImpl_(ss, userCtx, payload) {
@@ -505,7 +535,7 @@ function setNoteImpl_(ss, userCtx, payload) {
     return { ok: false, code: 'FORBIDDEN', data: null, warnings: ['메모를 저장할 권한이 없습니다.'] };
   }
 
-  return withLock_(function () {
+  var writeRes = withLock_(function () {
     var sheet = ss.getSheetByName(TAB_NOTES);
     if (!sheet) return { ok: false, code: 'SCHEMA', data: null, warnings: ['결석 사유 탭이 없습니다.'] };
     var nowIso = nowKstIso_();
@@ -533,28 +563,34 @@ function setNoteImpl_(ss, userCtx, payload) {
     writeConfigKey_(ss, 'rev', newRev);
     appendHistory_(ss, [[nowIso, userCtx.email, 'SET_NOTE', classId, studentId, dateStr, prevNote, note, '']]);
     SpreadsheetApp.flush();
-
-    var nextConfig = readConfig_(ss);
-    var fresh = loadGridAndTotals_(ss, nextConfig, true);
-    return {
-      ok: true,
-      code: 'OK',
-      data: {
-        key: studentId + '|' + dateStr,
-        note: {
-          date: dateStr,
-          classId: classId,
-          studentId: studentId,
-          name: studentName,
-          note: note,
-          author: userCtx.email,
-          updatedAt: nowIso
-        },
-        rev: newRev
-      },
-      warnings: fresh.warnings
-    };
+    evictGridCache_(config.year, config.rev);
+    return { ok: true, nowIso: nowIso, newRev: newRev };
   });
+
+  if (!writeRes.ok) return writeRes;
+
+  var postConfig = readConfig_(ss);
+  var fresh = loadGridAndTotals_(ss, postConfig, false);
+  return {
+    ok: true,
+    code: 'OK',
+    data: {
+      key: studentId + '|' + dateStr,
+      note: {
+        date: dateStr,
+        classId: classId,
+        studentId: studentId,
+        name: studentName,
+        note: note,
+        author: userCtx.email,
+        updatedAt: writeRes.nowIso
+      },
+      cells: fresh.cells,
+      totals: fresh.totals,
+      rev: postConfig.rev
+    },
+    warnings: fresh.warnings
+  };
 }
 
 function addGuestImpl_(ss, userCtx, payload) {
@@ -569,7 +605,7 @@ function addGuestImpl_(ss, userCtx, payload) {
   var memo = String(payload && payload.memo || '').trim();
   if (!name) return { ok: false, code: 'INVALID', data: null, warnings: ['새친구 이름을 입력해 주세요.'] };
 
-  return withLock_(function () {
+  var writeRes = withLock_(function () {
     var gSheet = ss.getSheetByName(TAB_GUESTS);
     var aSheet = ss.getSheetByName(TAB_GUEST_ATT);
     if (!gSheet || !aSheet) return { ok: false, code: 'SCHEMA', data: null, warnings: ['새친구 탭이 없습니다.'] };
@@ -593,22 +629,27 @@ function addGuestImpl_(ss, userCtx, payload) {
     writeConfigKey_(ss, 'rev', newRev);
     appendHistory_(ss, [[nowIso, userCtx.email, 'ADD_GUEST', grade, newId, visitDate, '', name, inviter]]);
     SpreadsheetApp.flush();
-
-    var nextConfig = readConfig_(ss);
-    var fresh = loadGridAndTotals_(ss, nextConfig, true);
-    return {
-      ok: true,
-      code: 'OK',
-      data: {
-        guestId: newId,
-        guests: fresh.guests,
-        guestAttendance: fresh.guestAttendance,
-        totals: fresh.totals,
-        rev: newRev
-      },
-      warnings: fresh.warnings
-    };
+    evictGridCache_(config.year, config.rev);
+    return { ok: true, guestId: newId, newRev: newRev };
   });
+
+  if (!writeRes.ok) return writeRes;
+
+  var postConfig = readConfig_(ss);
+  var fresh = loadGridAndTotals_(ss, postConfig, false);
+  return {
+    ok: true,
+    code: 'OK',
+    data: {
+      guestId: writeRes.guestId,
+      guests: fresh.guests,
+      guestAttendance: fresh.guestAttendance,
+      cells: fresh.cells,
+      totals: fresh.totals,
+      rev: postConfig.rev
+    },
+    warnings: fresh.warnings
+  };
 }
 
 function toggleGuestAttendanceImpl_(ss, userCtx, payload) {
@@ -622,7 +663,7 @@ function toggleGuestAttendanceImpl_(ss, userCtx, payload) {
     return { ok: false, code: 'INVALID', data: null, warnings: ['새친구 ID와 날짜가 필요합니다.'] };
   }
 
-  return withLock_(function () {
+  var writeRes = withLock_(function () {
     var aSheet = ss.getSheetByName(TAB_GUEST_ATT);
     if (!aSheet) return { ok: false, code: 'SCHEMA', data: null, warnings: ['새친구 출석 탭이 없습니다.'] };
     var nowIso = nowKstIso_();
@@ -647,21 +688,26 @@ function toggleGuestAttendanceImpl_(ss, userCtx, payload) {
     writeConfigKey_(ss, 'rev', newRev);
     appendHistory_(ss, [[nowIso, userCtx.email, 'GUEST_ATT', '새친구', guestId, dateStr, removed ? 'TRUE' : '', removed ? '' : 'TRUE', guestName]]);
     SpreadsheetApp.flush();
-
-    var nextConfig = readConfig_(ss);
-    var fresh = loadGridAndTotals_(ss, nextConfig, true);
-    return {
-      ok: true,
-      code: 'OK',
-      data: {
-        present: !removed,
-        guestAttendance: fresh.guestAttendance,
-        totals: fresh.totals,
-        rev: newRev
-      },
-      warnings: fresh.warnings
-    };
+    evictGridCache_(config.year, config.rev);
+    return { ok: true, removed: removed, newRev: newRev };
   });
+
+  if (!writeRes.ok) return writeRes;
+
+  var postConfig = readConfig_(ss);
+  var fresh = loadGridAndTotals_(ss, postConfig, false);
+  return {
+    ok: true,
+    code: 'OK',
+    data: {
+      present: !writeRes.removed,
+      guestAttendance: fresh.guestAttendance,
+      cells: fresh.cells,
+      totals: fresh.totals,
+      rev: postConfig.rev
+    },
+    warnings: fresh.warnings
+  };
 }
 
 function setConfigImpl_(ss, userCtx, payload) {
@@ -696,6 +742,7 @@ function setConfigImpl_(ss, userCtx, payload) {
     var newRev = cfg.rev + 1;
     writeConfigKey_(ss, 'rev', newRev);
     SpreadsheetApp.flush();
+    evictGridCache_(cfg.year, cfg.rev);
     return { ok: true, code: 'OK', data: { config: readConfig_(ss) }, warnings: [] };
   });
 }

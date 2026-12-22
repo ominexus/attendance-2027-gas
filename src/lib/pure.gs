@@ -123,6 +123,74 @@ function decodeRow(bits) {
 }
 
 /**
+ * Resolve a cell update against the sheet's actual value and client's expected value.
+ * - If actual != expected and actual == desired (same final intent): idempotent noop (no conflict toast).
+ * - If actual != expected and actual != desired: genuine CONFLICT.
+ * - If actual == desired: noop (UNCHANGED).
+ * - Otherwise: write desired value.
+ */
+function resolveCellChange(actual, expected, desired) {
+  var actualNorm = normalizeCellValue(actual);
+  var desiredNorm = normalizeCellValue(desired);
+  var hasExpected = expected !== undefined;
+  var expectedNorm = hasExpected ? normalizeCellValue(expected) : undefined;
+
+  if (hasExpected && actualNorm !== expectedNorm) {
+    if (actualNorm === desiredNorm) {
+      return { action: 'noop', reason: 'ALREADY_MATCHED', actual: actualNorm, value: desiredNorm };
+    }
+    return { action: 'conflict', reason: 'CONFLICT', actual: actualNorm, value: desiredNorm };
+  }
+  if (actualNorm === desiredNorm) {
+    return { action: 'noop', reason: 'UNCHANGED', actual: actualNorm, value: desiredNorm };
+  }
+  return { action: 'write', reason: 'OK', actual: actualNorm, value: desiredNorm };
+}
+
+/**
+ * Clone server cell bitstrings and overlay any still-pending local edits so
+ * concurrent updates from other users appear immediately without dropping local taps.
+ */
+function mergeServerCellsWithPending(serverCells, pendingMap, classes, dates) {
+  var merged = {};
+  var src = serverCells && typeof serverCells === 'object' ? serverCells : {};
+  var cKeys = Object.keys(src);
+  var i;
+  for (i = 0; i < cKeys.length; i++) {
+    var cid = cKeys[i];
+    merged[cid] = Array.isArray(src[cid]) ? src[cid].slice() : [];
+  }
+  var pending = pendingMap && typeof pendingMap === 'object' ? pendingMap : {};
+  var pKeys = Object.keys(pending);
+  if (!pKeys.length || !Array.isArray(classes) || !Array.isArray(dates)) return merged;
+
+  var stuIdxMap = {};
+  for (i = 0; i < classes.length; i++) {
+    var cls = classes[i];
+    if (!cls || !Array.isArray(cls.students)) continue;
+    var byId = {};
+    for (var s = 0; s < cls.students.length; s++) {
+      if (cls.students[s] && cls.students[s].id) byId[cls.students[s].id] = s;
+    }
+    stuIdxMap[cls.id] = byId;
+  }
+
+  for (i = 0; i < pKeys.length; i++) {
+    var item = pending[pKeys[i]];
+    if (!item || !merged[item.classId]) continue;
+    var classStuMap = stuIdxMap[item.classId];
+    var stuIdx = classStuMap ? classStuMap[item.student] : undefined;
+    var dIdx = dates.indexOf(item.date);
+    if (stuIdx === undefined || dIdx < 0) continue;
+    var curStr = typeof merged[item.classId][stuIdx] === 'string' ? merged[item.classId][stuIdx] : '';
+    if (dIdx >= curStr.length) continue;
+    var bit = normalizeCellValue(item.value) === 1 ? '1' : '-';
+    merged[item.classId][stuIdx] = curStr.slice(0, dIdx) + bit + curStr.slice(dIdx + 1);
+  }
+  return merged;
+}
+
+/**
  * Resolve effective role and metadata per v1.6 ACL + sheet permission rules:
  * - ACL admin/teacher/teacher_all require sheet editor/owner permission; otherwise downgrade to viewer/none.
  * - Unregistered sheet editors (not in ACL) are downgraded to 'viewer' with unregisteredEditor=true (write blocked).

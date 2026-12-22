@@ -439,5 +439,259 @@ test('shouldBumpRevOnSheetEdit triggers on class/master tabs and avoids loops on
   assert.equal(pure.shouldBumpRevOnSheetEdit('이력', 2, 3), false);
 });
 
+test('resolveCellChange resolves same-intent concurrent clicks idempotently and flags genuine conflicts', () => {
+  const res = (a, e, d) => ({ ...pure.resolveCellChange(a, e, d) });
+  // Two users both click Present on an empty/FALSE cell -> no conflict, no redundant write
+  assert.deepEqual(res(true, null, 1), {
+    action: 'noop',
+    reason: 'ALREADY_MATCHED',
+    actual: 1,
+    value: 1
+  });
+  // Two users both uncheck a Present cell -> no conflict
+  assert.deepEqual(res(false, 1, null), {
+    action: 'noop',
+    reason: 'ALREADY_MATCHED',
+    actual: null,
+    value: null
+  });
+  // Genuine disagreement -> CONFLICT
+  assert.deepEqual(res(true, null, null), {
+    action: 'conflict',
+    reason: 'CONFLICT',
+    actual: 1,
+    value: null
+  });
+  assert.deepEqual(res('', 1, 1), {
+    action: 'conflict',
+    reason: 'CONFLICT',
+    actual: null,
+    value: 1
+  });
+  // Normal writes (both empty and FALSE count as unchecked)
+  assert.deepEqual(res(false, null, 1), {
+    action: 'write',
+    reason: 'OK',
+    actual: null,
+    value: 1
+  });
+  assert.deepEqual(res(true, 1, null), {
+    action: 'write',
+    reason: 'OK',
+    actual: 1,
+    value: null
+  });
+  assert.deepEqual(res(false, false, null), {
+    action: 'noop',
+    reason: 'UNCHANGED',
+    actual: null,
+    value: null
+  });
+});
+
+test('mergeServerCellsWithPending merges remote checks while preserving local pending edits without mutation', () => {
+  const classes = [
+    {
+      id: '2-1',
+      students: [
+        { id: 'S0001', name: '김가명' },
+        { id: 'S0002', name: '이가명' }
+      ]
+    }
+  ];
+  const dates = ['2027-01-03', '2027-01-10'];
+  const serverCells = { '2-1': ['1-', '--'] }; // Another user checked S0001
+  const pendingMap = {
+    '2-1|S0002|2027-01-03': { classId: '2-1', student: 'S0002', date: '2027-01-03', value: 1, expected: null }
+  };
+  const merged = pure.mergeServerCellsWithPending(serverCells, pendingMap, classes, dates);
+  assert.deepEqual(merged['2-1'], ['1-', '1-']);
+  assert.deepEqual(serverCells['2-1'], ['1-', '--']); // original unmutated
+});
+
+test('app.html merges concurrent server cells on save while preserving pending edits and syncs on visibilitychange', () => {
+  const statsScript = fs.readFileSync(path.join(ROOT, 'src/ui/stats.html'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+  const appScript = fs.readFileSync(path.join(ROOT, 'src/ui/app.html'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+
+  const storageData = {};
+  const docListeners = {};
+  const winListeners = {};
+  let snapshotCalls = 0;
+  let capturedSetCellsCallback = null;
+  let capturedSetCellsPayload = null;
+  let clickHandler = null;
+  const timeouts = [];
+
+  const appEl = {
+    innerHTML: '',
+    addEventListener(type, fn) { if (type === 'click') clickHandler = fn; },
+    querySelector() { return null; }
+  };
+  const doc = {
+    readyState: 'complete',
+    hidden: false,
+    getElementById(id) { return id === 'app' ? appEl : null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) { docListeners[type] = fn; }
+  };
+  const win = {
+    __BOOTSTRAP__: {
+      ok: true,
+      code: 'OK',
+      data: {
+        user: { email: 'admin@example.com', name: '관리자', title: '서기', role: 'admin', assignedClasses: ['ALL'] },
+        auth: { needsAuth: false, authUrl: '' },
+        config: { year: 2027, dates: ['2027-01-03'], today: '2027-01-03', anchorDate: '2027-01-03', lockWeeks: 2, phase: 1, mode: '정상' },
+        classes: [{
+          id: '2-1',
+          label: '2학년 1반',
+          teacher: '',
+          students: [
+            { id: 'S0001', row: 2, name: '김가명', gender: '남', active: true },
+            { id: 'S0002', row: 3, name: '이가명', gender: '여', active: true },
+            { id: 'S0003', row: 4, name: '박가명', gender: '남', active: true }
+          ]
+        }],
+        cells: { '2-1': ['-', '-', '-'] },
+        totals: { byClass: { '2-1': [0] }, byGrade: { g1: [0], g2: [0], g3: [0] }, byWeek: [0], jeondoByWeek: [0], totalStudents: 3, top10: [], streak3Count: 0 },
+        notes: {},
+        guests: [],
+        guestAttendance: {},
+        rev: 1,
+        schema: 'fp1',
+        classSchemas: { '2-1': 'cfp-2-1' }
+      },
+      warnings: []
+    },
+    sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    localStorage: {
+      getItem(k) { return Object.prototype.hasOwnProperty.call(storageData, k) ? storageData[k] : null; },
+      setItem(k, v) { storageData[k] = v; },
+      removeItem(k) { delete storageData[k]; }
+    },
+    addEventListener(type, fn) { winListeners[type] = fn; },
+    setTimeout(fn, ms) { const rec = { fn, ms }; timeouts.push(rec); return timeouts.length; },
+    setInterval() { return 1; },
+    clearTimeout() {}
+  };
+  const googleMock = {
+    script: {
+      run: {
+        withSuccessHandler(okCb) {
+          return {
+            withFailureHandler() {
+              return {
+                api_setCells(payload) {
+                  capturedSetCellsPayload = payload;
+                  capturedSetCellsCallback = okCb;
+                },
+                api_snapshot() {
+                  snapshotCalls++;
+                  okCb({ ok: true, code: 'NO_CHANGE', data: { rev: 2, unchanged: true }, warnings: [] });
+                }
+              };
+            }
+          };
+        }
+      }
+    }
+  };
+
+  const runCtx = {
+    window: win,
+    document: doc,
+    navigator: { onLine: true },
+    google: googleMock,
+    console,
+    setTimeout: win.setTimeout,
+    setInterval: win.setInterval,
+    clearTimeout: win.clearTimeout,
+    Date, Object, Array, Number, String, Boolean, Math, JSON, Error
+  };
+  vm.createContext(runCtx);
+  vm.runInContext(statsScript, runCtx);
+  vm.runInContext(appScript, runCtx);
+
+  function flushLastDebounce() {
+    for (let i = timeouts.length - 1; i >= 0; i--) {
+      if (timeouts[i].ms === 400) {
+        const [{ fn }] = timeouts.splice(i, 1);
+        fn();
+        return;
+      }
+    }
+    throw new Error('No 400ms debounce timer found');
+  }
+
+  function makeCellTd(studentId, sidx) {
+    const attrs = {
+      'data-action': 'toggle-cell',
+      'data-class': '2-1',
+      'data-student': studentId,
+      'data-sidx': String(sidx),
+      'data-date': '2027-01-03',
+      'data-didx': '0'
+    };
+    return {
+      getAttribute(k) { return attrs[k] || null; },
+      setAttribute() {},
+      classList: { toggle() {}, add() {}, remove() {} },
+      querySelector() { return { textContent: '' }; },
+      closest(sel) { return sel === '[data-action]' ? this : null; }
+    };
+  }
+
+  // User B clicks S0002 -> flush sends classSchema
+  clickHandler({ target: makeCellTd('S0002', 1) });
+  flushLastDebounce();
+  assert.equal(capturedSetCellsPayload.classSchema, 'cfp-2-1');
+
+  // While S0002 RPC is in flight, User B also clicks S0003 (still pending!)
+  clickHandler({ target: makeCellTd('S0003', 2) });
+
+  // Server responds with S0001 (checked by User A!) + S0002 (confirmed) + S0003 (not written yet)
+  capturedSetCellsCallback({
+    ok: true,
+    code: 'OK',
+    data: {
+      applied: [{ student: 'S0002', date: '2027-01-03', value: 1 }],
+      conflicts: [],
+      cells: { '2-1': ['1', '1', '-'] },
+      totals: { byClass: { '2-1': [2] }, byGrade: { g1: [0], g2: [2], g3: [0] }, byWeek: [2], jeondoByWeek: [0], totalStudents: 3, top10: [], streak3Count: 0 },
+      rev: 2,
+      schema: 'fp1',
+      classSchemas: { '2-1': 'cfp-2-1' }
+    },
+    warnings: []
+  });
+
+  // Both S0001 (remote) and S0003 (local pending) must show as checked!
+  assert.equal(appEl.innerHTML.includes('aria-label="김가명 1/3 출석"'), true);
+  assert.equal(appEl.innerHTML.includes('aria-label="이가명 1/3 출석"'), true);
+  assert.equal(appEl.innerHTML.includes('aria-label="박가명 1/3 출석"'), true);
+
+  // Flush S0003 so pendingMap is empty, then simulate visibilitychange resume -> triggers api_snapshot
+  flushLastDebounce();
+  capturedSetCellsCallback({
+    ok: true,
+    code: 'OK',
+    data: {
+      applied: [{ student: 'S0003', date: '2027-01-03', value: 1 }],
+      conflicts: [],
+      cells: { '2-1': ['1', '1', '1'] },
+      rev: 3,
+      schema: 'fp1',
+      classSchemas: { '2-1': 'cfp-2-1' }
+    },
+    warnings: []
+  });
+  assert.equal(typeof docListeners.visibilitychange, 'function');
+  assert.equal(typeof winListeners.focus, 'function');
+  docListeners.visibilitychange();
+  assert.equal(snapshotCalls, 1);
+});
+
+
 
 

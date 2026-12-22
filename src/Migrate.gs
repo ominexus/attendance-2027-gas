@@ -25,13 +25,23 @@ function onOpen() {
  * WebApp reloads immediately and open tabs auto-sync within 30s polling.
  */
 function onEdit(e) {
+  var lock = null;
+  var hasLock = false;
   try {
     if (!e || !e.range) return;
     var sheet = e.range.getSheet();
     var sheetName = sheet ? sheet.getName() : '';
     var editedRow = e.range.getRow();
+    // Fast pre-check before touching LockService (zero lock overhead on derived/log tabs)
+    if (!shouldBumpRevOnSheetEdit(sheetName, editedRow, -1)) return;
+
     var ss = e.source || SpreadsheetApp.getActiveSpreadsheet();
     if (!ss) return;
+
+    // Short lock wait: if an app write already holds the lock, it bumps rev & evicts cache itself
+    lock = LockService.getScriptLock();
+    hasLock = lock.tryLock(2000);
+    if (!hasLock) return;
 
     var cfgSheet = ss.getSheetByName(TAB_CONFIG);
     if (!cfgSheet || cfgSheet.getLastRow() < 2) return;
@@ -57,13 +67,13 @@ function onEdit(e) {
     } else {
       cfgSheet.appendRow(['rev', nextRev, '']);
     }
-    try {
-      CacheService.getScriptCache().remove('grid:' + year + ':v' + curRev);
-    } catch (cacheErr) {
-      // non-fatal
-    }
+    evictGridCache_(year, curRev);
   } catch (err) {
     // Simple trigger must never interrupt manual sheet editing
+  } finally {
+    if (hasLock && lock) {
+      try { lock.releaseLock(); } catch (relErr) {}
+    }
   }
 }
 
@@ -214,6 +224,7 @@ function syncRosterFromMaster_(ss, actorEmail) {
   writeConfigKey_(ss, 'rev', nextRev);
   appendHistory_(ss, [[nowKstIso_(), actorEmail || 'menu', 'SYNC_ROSTER', '전체', '', '', '', 'ID+' + idAssigned + '/T' + teachersSynced, summary.join(', ')]]);
   SpreadsheetApp.flush();
+  evictGridCache_(cfg.year, cfg.rev);
 
   return {
     ok: true,

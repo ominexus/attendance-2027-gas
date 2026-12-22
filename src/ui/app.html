@@ -5,7 +5,8 @@
     var STORAGE_CACHE_KEY = 'att2027_grid_cache_v1';
     var STORAGE_QUEUE_KEY = 'att2027_offline_queue_v1';
     var CACHE_TTL_MS = 12 * 60 * 60 * 1000;
-    var POLL_MS = 30000;
+    var POLL_MS = 15000;
+    var POLL_THROTTLE_MS = 3000;
     var DEBOUNCE_MS = 400;
 
     var boot = window.__BOOTSTRAP__ || { ok: false, code: 'ERROR', data: null, warnings: [] };
@@ -22,6 +23,7 @@
       guestAttendance: (boot.data && boot.data.guestAttendance) || {},
       rev: (boot.data && boot.data.rev) || 0,
       schema: (boot.data && boot.data.schema) || '',
+      classSchemas: (boot.data && boot.data.classSchemas) || {},
       warnings: boot.warnings || [],
       activeDate: '',
       pendingMap: {},       // key: classId|studentId|date -> { classId, student, date, value, expected }
@@ -36,6 +38,7 @@
     var debounceTimer = null;
     var pollTimer = null;
     var toastTimer = null;
+    var lastPollAt = 0;
 
     function esc(s) {
       return String(s == null ? '' : s)
@@ -184,6 +187,40 @@
       if (!arr || typeof arr[stuIdx] !== 'string') return;
       var s = arr[stuIdx];
       arr[stuIdx] = s.slice(0, dateIdx) + bit + s.slice(dateIdx + 1);
+    }
+
+    function mergeServerCellsWithPending(serverCells, pendingMap, classes, dates) {
+      var merged = {};
+      var src = serverCells && typeof serverCells === 'object' ? serverCells : {};
+      Object.keys(src).forEach(function (cid) {
+        merged[cid] = Array.isArray(src[cid]) ? src[cid].slice() : [];
+      });
+      var pKeys = Object.keys(pendingMap || {});
+      if (!pKeys.length || !Array.isArray(classes) || !Array.isArray(dates)) return merged;
+
+      var stuIdxMap = {};
+      classes.forEach(function (cls) {
+        if (!cls || !Array.isArray(cls.students)) return;
+        var byId = {};
+        cls.students.forEach(function (st, si) {
+          if (st && st.id) byId[st.id] = si;
+        });
+        stuIdxMap[cls.id] = byId;
+      });
+
+      pKeys.forEach(function (k) {
+        var item = pendingMap[k];
+        if (!item || !merged[item.classId]) return;
+        var byId = stuIdxMap[item.classId];
+        var stuIdx = byId ? byId[item.student] : undefined;
+        var dIdx = dates.indexOf(item.date);
+        if (stuIdx === undefined || dIdx < 0) return;
+        var curStr = typeof merged[item.classId][stuIdx] === 'string' ? merged[item.classId][stuIdx] : '';
+        if (dIdx >= curStr.length) return;
+        var bit = item.value === 1 ? '1' : '-';
+        merged[item.classId][stuIdx] = curStr.slice(0, dIdx) + bit + curStr.slice(dIdx + 1);
+      });
+      return merged;
     }
 
     function findStudentLocation(classId, studentId) {
@@ -728,6 +765,7 @@
           {
             classId: classId,
             schema: state.schema,
+            classSchema: (state.classSchemas && state.classSchemas[classId]) || '',
             changes: batch.map(function (c) {
               return { student: c.student, date: c.date, value: c.value, expected: c.expected };
             }),
@@ -738,8 +776,8 @@
             state.offline = false;
             state.lastSyncError = '';
             if (!res || !res.ok) {
-              if (res && res.code === 'LOCKED' && tryNum < 3) {
-                var jitter = 300 + Math.floor(Math.random() * 250);
+              if (res && res.code === 'LOCKED' && tryNum < 4) {
+                var jitter = 300 + tryNum * 150 + Math.floor(Math.random() * 250);
                 setTimeout(function () { flushPendingQueue(tryNum + 1, isForced); }, jitter);
                 return;
               }
@@ -789,9 +827,13 @@
               }
             });
 
+            if (res.data && res.data.cells) {
+              state.cells = mergeServerCellsWithPending(res.data.cells, state.pendingMap, state.classes, state.config.dates);
+            }
             if (res.data && res.data.totals) state.totals = res.data.totals;
             if (res.data && typeof res.data.rev === 'number') state.rev = res.data.rev;
             if (res.data && res.data.schema) state.schema = res.data.schema;
+            if (res.data && res.data.classSchemas) state.classSchemas = res.data.classSchemas;
             state.lastSavedAt = nowHm();
             persistOfflineQueue();
             persistCache();
@@ -877,15 +919,22 @@
       scheduleFlush();
     }
 
-    function pollSnapshot() {
+    function pollSnapshot(forceImmediate) {
       if (document.hidden || state.offline || state.savingCount > 0 || Object.keys(state.pendingMap).length > 0) {
         return;
       }
+      var now = Date.now();
+      if (forceImmediate && now - lastPollAt < POLL_THROTTLE_MS) {
+        return;
+      }
+      lastPollAt = now;
       callGas('api_snapshot', { rev: state.rev }, function (res) {
         if (!res || !res.ok || !res.data || res.data.unchanged) return;
         state.rev = res.data.rev;
         if (Array.isArray(res.data.classes)) state.classes = res.data.classes;
-        state.cells = res.data.cells;
+        if (res.data.cells) {
+          state.cells = mergeServerCellsWithPending(res.data.cells, state.pendingMap, state.classes, state.config.dates);
+        }
         state.totals = res.data.totals;
         state.notes = res.data.notes;
         state.guests = res.data.guests;
@@ -893,6 +942,7 @@
         state.config.pastEditOpenUntil = res.data.pastEditOpenUntil;
         state.config.mode = res.data.mode;
         state.schema = res.data.schema;
+        if (res.data.classSchemas) state.classSchemas = res.data.classSchemas;
         state.warnings = res.warnings || [];
         persistCache();
         render();
@@ -943,6 +993,10 @@
                 return;
               }
               state.notes[res.data.key] = res.data.note;
+              if (res.data.cells) {
+                state.cells = mergeServerCellsWithPending(res.data.cells, state.pendingMap, state.classes, state.config.dates);
+              }
+              if (res.data.totals) state.totals = res.data.totals;
               state.rev = res.data.rev;
               state.modal = null;
               showToast('메모를 저장했습니다.');
@@ -962,6 +1016,9 @@
               return;
             }
             state.guestAttendance = res.data.guestAttendance;
+            if (res.data.cells) {
+              state.cells = mergeServerCellsWithPending(res.data.cells, state.pendingMap, state.classes, state.config.dates);
+            }
             state.totals = res.data.totals;
             state.rev = res.data.rev;
             showToast(res.data.present ? gname + ' 방문 체크됨' : gname + ' 방문 해제됨');
@@ -985,6 +1042,9 @@
               }
               state.guests = res.data.guests;
               state.guestAttendance = res.data.guestAttendance;
+              if (res.data.cells) {
+                state.cells = mergeServerCellsWithPending(res.data.cells, state.pendingMap, state.classes, state.config.dates);
+              }
               state.totals = res.data.totals;
               state.rev = res.data.rev;
               showToast(nameVal + ' 새친구를 등록했습니다.');
@@ -1044,10 +1104,11 @@
             callGas('api_bootstrap', { w: state.activeDate }, function (b) {
               if (b && b.ok && b.data) {
                 state.classes = b.data.classes;
-                state.cells = b.data.cells;
+                state.cells = mergeServerCellsWithPending(b.data.cells, state.pendingMap, b.data.classes, state.config.dates);
                 state.totals = b.data.totals;
                 state.rev = b.data.rev;
                 state.schema = b.data.schema;
+                if (b.data.classSchemas) state.classSchemas = b.data.classSchemas;
                 state.warnings = b.warnings || [];
                 state.modal = null;
                 render();
@@ -1135,6 +1196,16 @@
       });
       window.addEventListener('resize', function () {
         if (state.activeDate) scrollToWeek(state.activeDate, { center: true, instant: true });
+      });
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden && boot.ok && state.user.role !== 'none') {
+          pollSnapshot(true);
+        }
+      });
+      window.addEventListener('focus', function () {
+        if (boot.ok && state.user.role !== 'none') {
+          pollSnapshot(true);
+        }
       });
     }
 
