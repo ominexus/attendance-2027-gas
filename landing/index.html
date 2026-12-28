@@ -115,7 +115,7 @@
     <section id="pendingSection" class="hidden">
       <div class="notice">
         <strong>배포 URL 설정 대기 중</strong><br>
-        Apps Script 웹앱 최초 배포 후 <code>landing/index.html</code>의 <code>APPS_SCRIPT_URL</code>에 <code>/exec</code> 주소를 입력해 반영하면 바로 연결됩니다.
+        Cloud Run 웹앱 배포 후 <code>landing/index.html</code>의 <code>APP_URL</code>에 운영 주소를 입력해 반영하면 바로 연결됩니다.
       </div>
     </section>
 
@@ -138,7 +138,7 @@
 
     <!-- Normal browser (Chrome / Safari) state -->
     <section id="externalSection" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
-      <p>초대된 구글 계정으로 로그인하면 2027 고등부 출석부가 열립니다.</p>
+      <p>구글 계정으로 로그인하면 2027 고등부 출석부(Cloud Run)가 열립니다.</p>
       <a class="btn btn-primary" id="openAppBtn" href="#">출석부 앱 열기</a>
       <button type="button" class="btn" id="copyBtnExt">앱 링크 복사</button>
       <div id="copyStatusExt" style="font-size:12px;color:var(--accent);font-weight:600;text-align:center;min-height:18px;" aria-live="polite"></div>
@@ -153,19 +153,18 @@
     (function () {
       'use strict';
 
-      // Apps Script 웹앱 배포 완료 후 /exec URL을 아래에 입력하고 main에 push하세요.
-      // 예: 'https://script.google.com/macros/s/AKfycb.../exec'
-      var APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycby9NUcyvQE8KXiEIFAEdr4U3_-dRQnXoTe4M_LkGjWyUH1ikcLFh6uff5vOaM1fvNSo/exec';
+      // 운영 Cloud Run 웹앱 URL (끝 슬래시 없이 입력)
+      var APP_URL = 'https://attendance-2027-671872647466.asia-northeast3.run.app';
 
       function buildTargetUrl() {
-        if (!APPS_SCRIPT_URL) return '';
+        if (!APP_URL) return '';
         var params = new URLSearchParams(window.location.search);
         var w = params.get('w');
         if (w && /^\d{4}-\d{2}-\d{2}$/.test(w)) {
-          var sep = APPS_SCRIPT_URL.indexOf('?') >= 0 ? '&' : '?';
-          return APPS_SCRIPT_URL + sep + 'w=' + encodeURIComponent(w);
+          var sep = APP_URL.indexOf('?') >= 0 ? '&' : '?';
+          return APP_URL + sep + 'w=' + encodeURIComponent(w);
         }
-        return APPS_SCRIPT_URL;
+        return APP_URL;
       }
 
       function isInAppBrowser(ua) {

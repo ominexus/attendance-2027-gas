@@ -692,6 +692,78 @@ test('app.html merges concurrent server cells on save while preserving pending e
   assert.equal(snapshotCalls, 1);
 });
 
+test('Code.gs doGet redirects to Cloud Run with target="_top" and blocks all legacy api_* RPCs', () => {
+  const code = fs.readFileSync(path.join(ROOT, 'src/Code.gs'), 'utf8');
+  let capturedHtml = '';
+  const htmlOutput = {
+    setTitle() { return htmlOutput; },
+    addMetaTag() { return htmlOutput; },
+    setXFrameOptionsMode() { return htmlOutput; }
+  };
+  const ctx = {
+    console,
+    encodeURIComponent,
+    JSON,
+    PropertiesService: {
+      getScriptProperties() {
+        return { getProperty() { return null; } };
+      }
+    },
+    HtmlService: {
+      XFrameOptionsMode: { ALLOWALL: 'ALLOWALL' },
+      createHtmlOutput(html) {
+        capturedHtml = html;
+        return htmlOutput;
+      },
+      createHtmlOutputFromFile() {
+        return { getContent() { return ''; } };
+      }
+    }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(code, ctx, { filename: 'src/Code.gs' });
+
+  ctx.doGet({ parameter: { w: '2027-01-17' } });
+  assert.equal(
+    capturedHtml.includes('https://attendance-2027-671872647466.asia-northeast3.run.app?w=2027-01-17'),
+    true
+  );
+  assert.equal(capturedHtml.includes('target="_top"'), true);
+  assert.equal(capturedHtml.includes('새 출석부 열기'), true);
+
+  // Verify the inline script inside Code.gs parses cleanly
+  const scriptMatches = [...capturedHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.equal(scriptMatches.length, 1);
+  assert.doesNotThrow(() => new vm.Script(scriptMatches[0][1], { filename: 'Code.gs#doGet' }));
+
+  const apis = [
+    'api_bootstrap',
+    'api_snapshot',
+    'api_setCells',
+    'api_setNote',
+    'api_addGuest',
+    'api_toggleGuestAttendance',
+    'api_setConfig',
+    'api_syncRoster',
+    'api_previewWeekly',
+    'api_applyWeekly'
+  ];
+  for (const name of apis) {
+    const res = ctx[name]({ w: '2027-01-17' });
+    assert.equal(res.ok, false, `${name} should return ok=false`);
+    assert.equal(res.code, 'MOVED_TO_CLOUD_RUN', `${name} should return MOVED_TO_CLOUD_RUN`);
+  }
+});
+
+test('landing/index.html points to Cloud Run URL and not legacy Apps Script /exec', () => {
+  const html = fs.readFileSync(path.join(ROOT, 'landing/index.html'), 'utf8');
+  assert.equal(
+    html.includes('https://attendance-2027-671872647466.asia-northeast3.run.app'),
+    true
+  );
+  assert.equal(html.includes('script.google.com/macros/s/'), false);
+});
+
 
 
 
