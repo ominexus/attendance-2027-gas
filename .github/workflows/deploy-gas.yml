@@ -1,12 +1,6 @@
 name: Deploy Apps Script (clasp)
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "src/**"
-      - ".claspignore"
-      - ".github/workflows/deploy-gas.yml"
   workflow_dispatch:
     inputs:
       target:
